@@ -1,0 +1,1106 @@
+//! The staff table during a match: ledger, order of battle, signals tape,
+//! counter tray, throw lever, clock keys, alarms and telegrams.
+
+use super::{
+    Action, Aim, View,
+    canvas::{Align, Canvas, Rect, rgba, wrap},
+    dossier, field,
+    fonts::Face,
+    icons,
+    kit::materials::{BLUE, BRASS, Edge, GREEN, INK, PAPER, RED, Sheet},
+    labels, minimap, notes,
+    widgets::{self, Label, Style, brief, button, clock, grouped, percent},
+};
+use crate::{
+    game::{PLAYER, Session, adapter, adapter::Selection, feed::Tone},
+    render::nation_colors,
+};
+use salient_sim::{
+    BuildingKind, Command, Gain, NationId, Phase, Refusal, StrikeKind, World,
+    balance::FLAK_MISSILE, balance::TICKS_PER_SECOND, check,
+};
+
+/// Where the fixed furniture lies on a screen of a given size.
+pub struct Layout {
+    pub ledger: Rect,
+    pub board: Rect,
+    pub lever: Rect,
+    pub keys: Rect,
+    pub chart: Rect,
+    pub tray: Rect,
+    pub tape: Rect,
+    pub dossier: Rect,
+}
+
+pub const TRAY_PITCH: f32 = 50.;
+
+impl Layout {
+    pub fn new([w, h]: [f32; 2], nations: usize) -> Self {
+        let ledger = Rect::new(12., 12., 334., 126.);
+        // A short window lists fewer, to leave the lever and roster room.
+        let rows = nations.min(if h < 640. { 4 } else { 8 }) as f32;
+        let board = Rect::new(w - 250., 12., 238., 44. + rows * 17.);
+        let chart = Rect::new(w - 216., h - 144., 204., 132.);
+        let keys = Rect::new(w - 216., h - 190., 204., 34.);
+        let top = board.y + board.h + 20.;
+        let lever = Rect::new(w - 96., top, 84., (keys.y - top - 16.).min(320.));
+        let tray_w = BuildingKind::ALL.len() as f32 * TRAY_PITCH + 14.;
+        let tray_x = ((w - tray_w) * 0.5).max(248.).min(chart.x - tray_w - 14.);
+        let tray = Rect::new(tray_x, h - 100., tray_w, 88.);
+        let tape = Rect::new(12., h - 134., (tray_x - 26.).min(340.), 122.);
+        let dossier = Rect::new(12., 150., 292., tape.y - 150. - 14.);
+        Self {
+            ledger,
+            board,
+            lever,
+            keys,
+            chart,
+            tray,
+            tape,
+            dossier,
+        }
+    }
+}
+
+pub fn ink(nation: NationId) -> [u8; 3] {
+    let palette = nation_colors();
+    palette[usize::from(nation.max(1) - 1) % palette.len()]
+}
+
+/// A square of a nation's colour.
+pub fn swatch(c: &mut Canvas, at: [f32; 2], size: f32, nation: NationId) {
+    let r = Rect::new(at[0], at[1], size, size);
+    c.fill(r, rgba(ink(nation), 255));
+    c.frame(r, 1., rgba(INK, 220));
+}
+
+pub fn draw(view: &View, session: &Session, c: &mut Canvas) {
+    let layout = Layout::new(c.size, session.world.nations().len());
+    alarms(view, session, &layout, c);
+    ledger(session, &layout, c);
+    field::roster(view, session, &layout, c);
+    board(session, &layout, c);
+    lever(view, session, &layout, c);
+    // Staff notes make room for the roster.
+    let anchor = field::roster_rect(session, &layout).unwrap_or(layout.lever);
+    notes::draw(view, session, &layout, anchor, c);
+    keys(session, &layout, c);
+    minimap::frame(view, layout.chart, c);
+    tape(session, &layout, c);
+    tray(view, session, &layout, c);
+    dossier::draw(view, session, layout.dossier, c);
+    mode_hint(view, session, &layout, c);
+    preview(view, session, c);
+    if let Some(Aim::Strike(kind)) = view.state.aim {
+        strike_preview(view, session, kind, c);
+    }
+    field::draw(view, session, c);
+}
+
+/// Where a click would actually put a building: the cell itself, or the
+/// nearest good one within a few cells.
+pub fn site(world: &World, kind: BuildingKind, cell: u32) -> Result<u32, Refusal> {
+    let command = Command::Build { kind, cell };
+    match check(world, PLAYER, &command) {
+        Ok(()) => Ok(cell),
+        Err(e @ (Refusal::TooClose | Refusal::NotOnCoast | Refusal::OnWater)) => world
+            .placement_near(PLAYER, kind, cell, 4)
+            .ok_or(e)
+            .and_then(|at| check(world, PLAYER, &Command::Build { kind, cell: at }).map(|()| at)),
+        Err(e) => Err(e),
+    }
+}
+
+/// The strike being aimed: what it would do here, and how far we can reach.
+fn strike_preview(view: &View, session: &Session, kind: StrikeKind, c: &mut Canvas) {
+    let world = &session.world;
+    for silo in world.buildings() {
+        let range = world.strike_quote(PLAYER, kind, None).range;
+        if silo.owner == PLAYER && silo.kind == BuildingKind::Silo && silo.level > 0 {
+            let at = adapter::cell_position(world, silo.cell);
+            labels::ring(view, session, c, at, range, rgba(PAPER, 200));
+        }
+    }
+    let (Some(p), Some((camera, heights))) = (c.pointer, view.map) else {
+        return;
+    };
+    if c.blockers.iter().any(|b| b.contains(p)) {
+        return;
+    }
+    let Some([x, y]) = camera.pick([p[0] / c.size[0], p[1] / c.size[1]], heights) else {
+        return;
+    };
+    let cell = y * world.map().width + x;
+    let quote = world.strike_quote(PLAYER, kind, Some(cell));
+    let refusal = check(world, PLAYER, &Command::Strike { kind, cell }).err();
+    let at = [x as f32 + 0.5, y as f32 + 0.5];
+    labels::ring(view, session, c, at, quote.radius as f32, rgba(RED, 255));
+    let words = match refusal {
+        Some(e) => e.to_string(),
+        None => format!(
+            "{} gold. About {} cells, {} troops and {} works lost. Lands in {:.0}s.{}{}",
+            grouped(quote.price),
+            quote.cells,
+            brief(f64::from(quote.troops_killed)),
+            quote.buildings,
+            quote.flight,
+            if quote.stop_chance > 0. {
+                format!(
+                    " Flak stops it {:.0}% of the time.",
+                    quote.stop_chance * 100.
+                )
+            } else {
+                String::new()
+            },
+            if quote.betrays.is_some() {
+                " It would betray an ally."
+            } else {
+                ""
+            }
+        ),
+    };
+    let lines = wrap(&words, 32);
+    let tag = Rect::new(p[0] + 18., p[1] + 18., 250., lines.len() as f32 * 15. + 10.);
+    c.fill(tag, rgba(PAPER, 248));
+    c.frame(tag, 1.5, rgba(RED, 255));
+    for (i, line) in lines.into_iter().enumerate() {
+        c.typed(line, [tag.x + 9., tag.y + 5. + i as f32 * 15.], 12., INK);
+    }
+}
+
+/// What placing `kind` under the pointer would do: the verdict in a word or
+/// two, and the particulars.
+struct Site {
+    color: [u8; 3],
+    short: String,
+    full: String,
+}
+
+fn site_under(view: &View, session: &Session, c: &Canvas, kind: BuildingKind) -> Option<Site> {
+    let world = &session.world;
+    let cell = field::pointed(view, session, c)?;
+    // A site is judged whether or not the gold is there yet.
+    let short_of = |at| {
+        (world.build_cost(PLAYER, kind) - world.nation(PLAYER).map_or(0., |n| n.gold)).max(0.)
+            * f64::from(u8::from(world.check_site(PLAYER, kind, at).is_ok()))
+    };
+    let judged = match site(world, kind, cell) {
+        // What is wrong with the ground, if anything, matters more.
+        Err(Refusal::NotEnoughGold) => world.check_site(PLAYER, kind, cell).map(|()| cell),
+        other => other,
+    };
+    Some(match judged {
+        Ok(at) => {
+            let progress = field::progress(world, kind, at);
+            let preview = world.cluster_preview(PLAYER, kind, at);
+            let (short, color) = match (&progress, preview.completes, preview.joins) {
+                (None, ..) if kind == BuildingKind::FlakTower => (
+                    format!("Stops {:.0}% of missiles", FLAK_MISSILE[0] * 100.),
+                    INK,
+                ),
+                (None, ..) => ("No group bonus".to_string(), INK),
+                (_, true, _) => ("COMPLETES IT".to_string(), GREEN),
+                (_, _, true) => ("Extends it".to_string(), GREEN),
+                _ => (format!("{} of 3", preview.count.min(2)), INK),
+            };
+            let mut full = progress.unwrap_or_else(|| match kind {
+                BuildingKind::FlakTower => "Towers do not add up; MIRVs cannot be stopped".into(),
+                _ => "No bonus for standing together".into(),
+            });
+            if let Some(gain) = gain_words(world.build_gain(PLAYER, kind, at)) {
+                full = format!("{full}. {gain}");
+            }
+            let lacking = short_of(at);
+            if lacking > 0. {
+                full = format!("{full}. We lack {} gold", grouped(lacking.ceil()));
+            }
+            Site { color, short, full }
+        }
+        Err(e) => Site {
+            color: RED,
+            short: dossier::short(e).to_string(),
+            full: e.to_string(),
+        },
+    })
+}
+
+/// The piece in hand, following the pointer and saying whether it may go there.
+fn preview(view: &View, session: &Session, c: &mut Canvas) {
+    let (Some(Aim::Build(kind)), Some(p)) = (view.state.aim, c.pointer) else {
+        return;
+    };
+    let Some(found) = site_under(view, session, c, kind) else {
+        return;
+    };
+    c.disc(p, 15., rgba(PAPER, 235));
+    c.disc(p, 12.5, rgba(found.color, 255));
+    icons::building(c, kind, p, 17., rgba(PAPER, 255));
+    field::tag(view, session, c, &[(found.short, found.color)]);
+}
+
+/// What a building or a level would add, in one line.
+pub fn gain_words(gain: Gain) -> Option<String> {
+    let mut parts = Vec::new();
+    if gain.population >= 1. {
+        parts.push(format!(
+            "+{} population",
+            grouped(f64::from(gain.population))
+        ));
+    }
+    if gain.max_troops >= 1. {
+        parts.push(format!("+{} army", grouped(f64::from(gain.max_troops))));
+    }
+    if gain.income >= 0.5 {
+        parts.push(format!("+{:.0} gold/s", gain.income));
+    }
+    if gain.storage >= 1. {
+        parts.push(format!("+{} vault room", brief(gain.storage)));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// The lever's setting for the pointer at height `y` on its `track`.
+pub fn lever_value(track: Rect, y: f32) -> u8 {
+    let share = 1. - (y - track.y - 11.) / (track.h - 22.).max(1.);
+    (1. + share.clamp(0., 1.) * 99.).round() as u8
+}
+
+fn ledger(session: &Session, layout: &Layout, c: &mut Canvas) {
+    let r = layout.ledger;
+    let world = &session.world;
+    let Some(stats) = world.stats(PLAYER) else {
+        return;
+    };
+    c.paper(r, Sheet::Ledger, Edge::Punched, 11);
+    let x = r.x + 30.;
+    let right = r.x + r.w - 12.;
+    let row = |c: &mut Canvas, y: f32, name: &str, value: f64, limit: f64, aside: String| {
+        c.stencil(name, [x, y + 3.], 14., rgba(INK, 255), Align::Left);
+        c.figure(grouped(value), [x + 152., y - 2.], 20., INK, Align::Right);
+        c.figure(
+            format!("/{}", grouped(limit)),
+            [x + 155., y + 3.],
+            13.,
+            [96, 76, 54],
+            Align::Left,
+        );
+        c.figure(aside, [right, y + 4.], 12., GREEN, Align::Right);
+    };
+    let income = world
+        .nation(PLAYER)
+        .map_or(0., |n| n.income() + n.trade_income());
+    row(
+        c,
+        r.y + 10.,
+        "GOLD",
+        stats.gold,
+        stats.storage,
+        format!("+{income:.0}/s"),
+    );
+    widgets::gauge(
+        c,
+        Rect::new(x, r.y + 33., r.w - 42., 9.),
+        (stats.gold / stats.storage.max(1.)) as f32,
+        [178, 132, 40],
+    );
+    let elsewhere = stats.landed + stats.at_sea;
+    let aside = if elsewhere >= 1. {
+        format!("+{} abroad", brief(f64::from(elsewhere)))
+    } else {
+        format!("{:.0}% called up", stats.availability * 100.)
+    };
+    row(
+        c,
+        r.y + 48.,
+        "TROOPS",
+        f64::from(stats.troops),
+        f64::from(stats.max_troops),
+        String::new(),
+    );
+    let falling = session.losses_per_second();
+    if falling >= 1. {
+        c.figure(
+            format!("falling {}/s", brief(f64::from(falling))),
+            [right, r.y + 82.],
+            12.,
+            RED,
+            Align::Right,
+        );
+    } else {
+        c.figure(aside, [right, r.y + 82.], 11., GREEN, Align::Right);
+    }
+    // The gauge shows what is kept back and what the war may take.
+    let gauge = Rect::new(x, r.y + 71., r.w - 42., 11.);
+    let share = stats.troops / stats.max_troops.max(1.);
+    widgets::gauge(c, gauge, share, RED);
+    let kept = (stats.reserve / stats.max_troops.max(1.)).clamp(0., 1.);
+    c.fill(
+        Rect::new(
+            gauge.x + 1.,
+            gauge.y + 1.,
+            (gauge.w - 2.) * kept.min(share),
+            gauge.h - 2.,
+        ),
+        rgba(BLUE, 245),
+    );
+    // What has just fallen is left struck through beyond the bar.
+    let lost = session.recent_losses() / stats.max_troops.max(1.);
+    if lost > 0.002 {
+        let from = gauge.x + 1. + (gauge.w - 2.) * share.clamp(0., 1.);
+        let w = ((gauge.w - 2.) * lost).min(gauge.x + gauge.w - 1. - from);
+        c.hazard(Rect::new(from, gauge.y + 1., w.max(3.), gauge.h - 2.), 255);
+    }
+    if c.place(
+        Rect::new(x, r.y + 46., r.w - 42., 48.),
+        Action::Goto(PLAYER),
+        Some(format!(
+            "The army can hold {}: {} population, {:.0}% of it called up. Click for where it \
+             comes from.",
+            grouped(f64::from(stats.max_troops)),
+            grouped(f64::from(stats.population)),
+            stats.availability * 100.
+        )),
+        None,
+    ) {
+        c.fill(
+            Rect::new(x - 4., r.y + 46., r.w - 34., 22.),
+            [80, 50, 20, 30],
+        );
+    }
+    c.figure("kept home", [x, r.y + 82.], 11., BLUE, Align::Left);
+    c.figure("for war", [x + 72., r.y + 82.], 11., RED, Align::Left);
+    c.stencil("LAND", [x, r.y + 102.], 14., rgba(INK, 255), Align::Left);
+    c.figure(
+        percent(stats.land_share),
+        [x + 58., r.y + 98.],
+        19.,
+        INK,
+        Align::Left,
+    );
+    let alive = world.nations().iter().filter(|n| n.alive).count();
+    c.typed(
+        format!("{alive}/{} nations", world.nations().len()),
+        [x + 118., r.y + 102.],
+        11.,
+        INK,
+    );
+    c.figure(
+        clock(world.tick()),
+        [right, r.y + 99.],
+        16.,
+        INK,
+        Align::Right,
+    );
+}
+
+fn board(session: &Session, layout: &Layout, c: &mut Canvas) {
+    let r = layout.board;
+    c.paper(r, Sheet::Plain, Edge::Torn, 23);
+    c.stencil(
+        "ORDER OF BATTLE",
+        [r.x + r.w * 0.5, r.y + 6.],
+        15.,
+        rgba(INK, 255),
+        Align::Centre,
+    );
+    c.fill(
+        Rect::new(r.x + 10., r.y + 28., r.w - 20., 1.),
+        rgba(INK, 160),
+    );
+    let world = &session.world;
+    let mut ranked: Vec<_> = world.nations().iter().filter(|n| n.alive).collect();
+    ranked.sort_by(|a, b| b.land.cmp(&a.land).then(a.id.cmp(&b.id)));
+    let rows = ((r.h - 44.) / 17.).round() as usize;
+    let mine = ranked.iter().position(|n| n.id == PLAYER);
+    let mut shown: Vec<usize> = (0..rows.min(ranked.len())).collect();
+    if let (Some(mine), Some(last)) = (mine, shown.last_mut())
+        && mine >= rows
+    {
+        *last = mine;
+    }
+    let land = world.map().land_cells.max(1) as f32;
+    for (row, &rank) in shown.iter().enumerate() {
+        let n = ranked[rank];
+        let y = r.y + 32. + row as f32 * 17.;
+        let line = Rect::new(r.x + 6., y, r.w - 12., 17.);
+        if n.id == PLAYER {
+            c.fill(line, [190, 60, 44, 48]);
+        }
+        if c.place(
+            line,
+            Action::Goto(n.id),
+            Some(format!("Find {}", n.name)),
+            None,
+        ) {
+            c.fill(line, [80, 50, 20, 34]);
+        }
+        c.figure(
+            format!("{}", rank + 1),
+            [r.x + 24., y + 1.],
+            11.,
+            INK,
+            Align::Right,
+        );
+        swatch(c, [r.x + 29., y + 4.], 9., n.id);
+        let mut name = n.name.to_string();
+        name.truncate(13);
+        c.typed(name, [r.x + 43., y + 1.], 12., INK);
+        c.figure(
+            percent(n.land as f32 / land),
+            [r.x + r.w - 54., y + 1.],
+            12.,
+            INK,
+            Align::Right,
+        );
+        c.figure(
+            brief(f64::from(n.troops)),
+            [r.x + r.w - 10., y + 1.],
+            12.,
+            INK,
+            Align::Right,
+        );
+    }
+}
+
+fn lever(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
+    let r = layout.lever;
+    c.block_of_wood(r, 5);
+    let set = session.commitment();
+    let spent = session.spent() && ((view.state.time * 3.) as u32).is_multiple_of(2);
+    let cx = r.x + r.w * 0.5;
+    c.stencil(
+        "COMMIT",
+        [cx, r.y + 4.],
+        13.,
+        rgba(PAPER, 255),
+        Align::Centre,
+    );
+    let track = Rect::new(r.x + 8., r.y + 24., r.w - 16., r.h - 90.);
+    // The brass slot.
+    c.fill(
+        Rect::new(cx - 9., track.y - 2., 18., track.h + 4.),
+        rgba(BRASS, 255),
+    );
+    c.fill(
+        Rect::new(cx - 4., track.y + 4., 8., track.h - 8.),
+        [24, 14, 6, 255],
+    );
+    let reach = track.h - 22.;
+    let y_of = |percent: f32| track.y + 11. + reach * (1. - (percent - 1.) / 99.);
+    for step in 0..=10 {
+        let y = y_of((step as f32 * 10.).max(1.));
+        let long = step % 5 == 0;
+        let len = if long { 11. } else { 6. };
+        c.fill(Rect::new(cx - 10. - len, y, len, 1.5), rgba(PAPER, 210));
+        c.fill(Rect::new(cx + 10., y, len, 1.5), rgba(PAPER, 210));
+    }
+    let y = y_of(f32::from(set));
+    c.knob(Rect::new(cx - 29., y - 11., 58., 22.));
+    c.fill(Rect::new(cx - 20., y - 0.5, 40., 1.5), [255, 226, 190, 170]);
+    c.place(
+        track,
+        Action::Lever,
+        Some(format!(
+            "Willing to lose {set}% of our troops in war. Drag, scroll, or press [ and ]."
+        )),
+        None,
+    );
+    let plate = Rect::new(r.x + 6., r.y + r.h - 62., r.w - 12., 56.);
+    c.fill(plate, rgba(if spent { RED } else { PAPER }, 255));
+    c.frame(plate.inset(2.), 1., rgba(INK, 150));
+    let ink = if spent { PAPER } else { INK };
+    c.figure(
+        format!("{set}%"),
+        [cx, plate.y + 1.],
+        21.,
+        ink,
+        Align::Centre,
+    );
+    c.figure("to war", [cx, plate.y + 26.], 10., ink, Align::Centre);
+    let kept = session.world.nation(PLAYER).map_or(0., |n| {
+        n.baseline.unwrap_or(n.troops) * (1. - f32::from(set) / 100.)
+    });
+    c.figure(
+        format!("keep {}", brief(f64::from(kept))),
+        [cx, plate.y + 40.],
+        10.,
+        ink,
+        Align::Centre,
+    );
+}
+
+fn keys(session: &Session, layout: &Layout, c: &mut Canvas) {
+    let r = layout.keys;
+    let speed = session.clock.speed;
+    let w = (r.w - 12.) / 5.;
+    widgets::key(
+        c,
+        Rect::new(r.x, r.y, w, r.h),
+        "ESC",
+        false,
+        "Stand down: pause and menu",
+        Action::Menu,
+    );
+    for (i, (value, text, note)) in [
+        (0, "II", "Pause (Space)"),
+        (1, "1x", "Normal speed (, and .)"),
+        (2, "2x", "Double speed (, and .)"),
+        (4, "4x", "Four times speed (, and .)"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = r.x + (i + 1) as f32 * (w + 3.);
+        widgets::key(
+            c,
+            Rect::new(x, r.y, w, r.h),
+            text,
+            speed == value,
+            note,
+            Action::Speed(value),
+        );
+    }
+}
+
+fn tape(session: &Session, layout: &Layout, c: &mut Canvas) {
+    let r = layout.tape;
+    c.paper(r, Sheet::Plain, Edge::Cut, 31);
+    // Sprocket holes of the teleprinter roll.
+    let mut y = r.y + 7.;
+    while y < r.y + r.h - 4. {
+        c.disc([r.x + 7., y], 2.2, [60, 40, 20, 190]);
+        c.disc([r.x + r.w - 7., y], 2.2, [60, 40, 20, 190]);
+        y += 12.;
+    }
+    c.stencil(
+        "SIGNALS",
+        [r.x + 18., r.y + 3.],
+        13.,
+        rgba(INK, 235),
+        Align::Left,
+    );
+    let columns = ((r.w - 36.) / 7.) as usize;
+    let room = ((r.h - 26.) / 14.) as usize;
+    let mut printed: Vec<(String, Tone, Option<NationId>)> = Vec::new();
+    for line in session.feed.lines.iter().rev() {
+        let parts = wrap(&line.text, columns.max(12));
+        if printed.len() + parts.len() > room {
+            break;
+        }
+        for part in parts.into_iter().rev() {
+            printed.push((part, line.tone, line.about));
+        }
+    }
+    let base = r.y + r.h - 20.;
+    for (i, (text, tone, about)) in printed.into_iter().enumerate() {
+        let y = base - i as f32 * 14.;
+        let color = match tone {
+            Tone::Alarm => RED,
+            Tone::Ours => INK,
+            Tone::World => [112, 92, 68],
+        };
+        if let Some(about) = about {
+            let row = Rect::new(r.x + 14., y, r.w - 28., 14.);
+            if c.hit(row, Action::Goto(about)) {
+                c.fill(row, [80, 50, 20, 34]);
+            }
+        }
+        c.worn(text, [r.x + 18., y], 12., color);
+    }
+}
+
+fn tray(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
+    let r = layout.tray;
+    let world = &session.world;
+    c.block_of_wood(r, 9);
+    let gold = world.nation(PLAYER).map_or(0., |n| n.gold);
+    let running = world.phase() == Phase::Running;
+    for (i, kind) in BuildingKind::ALL.into_iter().enumerate() {
+        let x = r.x + 9. + i as f32 * TRAY_PITCH;
+        let slot = Rect::new(x, r.y + 10., 46., 70.);
+        let cost = world.build_cost(PLAYER, kind);
+        let chosen = view.state.aim == Some(Aim::Build(kind));
+        let together = field::cluster_words(kind).map_or_else(
+            || match kind {
+                BuildingKind::FlakTower => format!(
+                    "Level 1 stops {:.0}% of missiles and no nukes; MIRVs cannot be \
+                     stopped. Towers do not add up.",
+                    FLAK_MISSILE[0] * 100.
+                ),
+                _ => "No bonus for standing together.".to_string(),
+            },
+            |(name, gives)| format!("Three together make {name}: {gives}."),
+        );
+        let about = format!(
+            "{} [key {}]: {}. Costs {} gold. {together}",
+            kind.name(),
+            (i + 1) % 10,
+            purpose(kind),
+            grouped(cost)
+        );
+        let lacking = gold < cost;
+        let refused = lacking
+            .then(|| format!("{about} We lack {}.", grouped(cost - gold)))
+            .or_else(|| (!running).then(|| "The match is not running.".into()));
+        let off = refused.is_some();
+        let over = c.place(slot, Action::Aim(Aim::Build(kind)), Some(about), refused);
+        let lift = if chosen {
+            -4.
+        } else if over && !off {
+            -2.
+        } else {
+            0.
+        };
+        let face = Rect::new(x + 2., r.y + 12. + lift, 42., 42.);
+        let paint = if chosen {
+            [176, 48, 36]
+        } else if off {
+            [158, 140, 112]
+        } else {
+            [244, 228, 184]
+        };
+        c.counter(face, paint, off, 40 + i as u32);
+        // Counters sit under their pictures, which are ink.
+        let mark = if chosen {
+            rgba(PAPER, 255)
+        } else if off {
+            rgba([44, 32, 22], 215)
+        } else {
+            rgba(INK, 255)
+        };
+        icons::building(c, kind, [face.x + 21., face.y + 23.], 26., mark);
+        c.figure(
+            // The tenth is on the 0 key.
+            format!("{}", (i + 1) % 10),
+            [face.x + 5., face.y + 2.],
+            10.,
+            if off { PAPER } else { INK },
+            Align::Left,
+        );
+        // Affordable prices stand on a paper ticket; the rest are bare and red.
+        let ticket = Rect::new(x + 2., r.y + 61., 42., 18.);
+        if !off {
+            c.fill(ticket, rgba(PAPER, 255));
+            c.fill(
+                Rect::new(ticket.x, ticket.y, ticket.w, 3.),
+                rgba(GREEN, 255),
+            );
+        }
+        c.figure(
+            brief(cost),
+            [x + 23., r.y + 63.],
+            12.,
+            if off { [232, 128, 100] } else { INK },
+            Align::Centre,
+        );
+    }
+}
+
+pub fn purpose(kind: BuildingKind) -> &'static str {
+    match kind {
+        BuildingKind::Factory => "gold income",
+        BuildingKind::Port => "sea trade and expeditions; level 2 makes warships",
+        BuildingKind::Market => "land trade, cheap",
+        BuildingKind::Bank => "holds more gold",
+        BuildingKind::City => "more population",
+        BuildingKind::Base => "more of the population under arms",
+        BuildingKind::Hospital => "troops recover faster",
+        BuildingKind::Outpost => "defends its surroundings; three make tanks",
+        BuildingKind::Silo => "missiles; three make nukes and MIRVs",
+        BuildingKind::FlakTower => "shoots down missiles and nukes",
+    }
+}
+
+fn world_unit_is_ours(session: &Session, id: u32) -> bool {
+    session.world.unit(id).is_some_and(|u| u.owner == PLAYER)
+}
+
+fn mode_hint(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
+    let tray = layout.tray;
+    let mut y = tray.y - 34.;
+    let (text, cancel) = match view.state.aim {
+        // Told above, with its particulars.
+        Some(Aim::Build(_)) => (String::new(), true),
+        Some(Aim::Strike(kind)) => (
+            format!(
+                "{}: click the target",
+                match kind {
+                    StrikeKind::Missile => "Missile",
+                    StrikeKind::Nuke => "Nuke",
+                    StrikeKind::Mirv => "MIRV",
+                }
+            ),
+            true,
+        ),
+        Some(Aim::March(_)) => ("March: click the destination".to_string(), true),
+        None => match view.state.selection {
+            Selection::Unit(id) if world_unit_is_ours(session, id) => (
+                "Click to send it; a name plate opens its file".to_string(),
+                false,
+            ),
+            _ => (String::new(), false),
+        },
+    };
+    if !cancel && !text.is_empty() {
+        let r = Rect::new(tray.x + 40., y, tray.w - 80., 26.);
+        c.paper(r, Sheet::Manila, Edge::Cut, 53);
+        c.worn(text.clone(), [r.x + 12., r.y + 5.], 14., INK);
+        y -= 30.;
+    }
+    // The particulars of a site are docked here, clear of the ground.
+    if let Some(Aim::Build(kind)) = view.state.aim {
+        let found = site_under(view, session, c, kind);
+        let (full, color) = found.map_or_else(
+            || (format!("Placing {}: click our land", kind.name()), INK),
+            |f| (f.full, f.color),
+        );
+        let lines = wrap(&full, ((tray.w - 40.) / 7.3) as usize);
+        let tall = 26. + lines.len() as f32 * 15.;
+        let r = Rect::new(tray.x + 10., tray.y - tall - 6., tray.w - 20., tall);
+        c.paper(r, Sheet::Manila, Edge::Cut, 51);
+        c.stencil(
+            &format!(
+                "{}: {} GOLD",
+                kind.name().to_uppercase(),
+                grouped(session.world.build_cost(PLAYER, kind))
+            ),
+            [r.x + 12., r.y + 3.],
+            14.,
+            rgba(INK, 255),
+            Align::Left,
+        );
+        for (i, line) in lines.into_iter().enumerate() {
+            c.worn(line, [r.x + 12., r.y + 22. + i as f32 * 15.], 12., color);
+        }
+        button(
+            c,
+            Rect::new(r.x + r.w - 92., r.y + 3., 86., 19.),
+            Style::Plain,
+            Label {
+                text: "CANCEL",
+                ..Label::default()
+            },
+            Action::CancelAim,
+        );
+        return;
+    }
+    if cancel {
+        let r = Rect::new(tray.x + 20., y, tray.w - 40., 26.);
+        c.paper(r, Sheet::Manila, Edge::Cut, 51);
+        c.worn(text, [r.x + 12., r.y + 5.], 14., INK);
+        button(
+            c,
+            Rect::new(r.x + r.w - 92., r.y + 3., 86., 20.),
+            Style::Plain,
+            Label {
+                text: "CANCEL",
+                ..Label::default()
+            },
+            Action::CancelAim,
+        );
+        y -= 30.;
+    }
+    if let Some((message, at)) = &view.state.toast
+        && view.state.time - at < 3.5
+    {
+        let w = (message.chars().count() as f32 * 8.2 + 30.).min(tray.w + 40.);
+        let r = Rect::new(tray.x + (tray.w - w) * 0.5, y, w, 26.);
+        c.paper(r, Sheet::Telegram, Edge::Cut, 52);
+        c.worn(message.clone(), [r.x + 14., r.y + 5.], 14., RED);
+    } else if session.clock.speed == 0 && view.state.aim.is_none() {
+        c.stamp(
+            "PAUSED",
+            [tray.x + tray.w * 0.5, y + 6.],
+            22.,
+            RED,
+            -0.05,
+            235,
+        );
+    }
+}
+
+/// The loud part: invasion, an empty pool, incoming weapons, telegrams.
+fn alarms(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
+    let world = &session.world;
+    let time = view.state.time;
+    let flash = ((time * 2.5) as u32).is_multiple_of(2);
+    let invaders = session.invaders();
+    let spent = session.spent();
+    let name = |id: NationId| world.nation(id).map_or("?", |n| n.name).to_uppercase();
+    let left = layout.ledger.x + layout.ledger.w + 14.;
+    let right = layout.board.x - 14.;
+    let w = (right - left).min(440.);
+    let x = ((c.size[0] - w) * 0.5).clamp(left, right - w);
+    let mut y = 12.;
+
+    if !invaders.is_empty() {
+        // Hazard paint round the whole screen.
+        let [sw, sh] = c.size;
+        let alpha = if flash { 255 } else { 150 };
+        for edge in [
+            Rect::new(0., 0., sw, 7.),
+            Rect::new(0., sh - 7., sw, 7.),
+            Rect::new(0., 7., 7., sh - 14.),
+            Rect::new(sw - 7., 7., 7., sh - 14.),
+        ] {
+            c.hazard(edge, alpha);
+        }
+        let r = Rect::new(x, y + 2., w, 66.);
+        c.brass(r, true, 61);
+        let enamel = r.inset(6.);
+        c.fill(
+            enamel,
+            rgba(if flash { [196, 38, 26] } else { [138, 24, 18] }, 255),
+        );
+        c.frame(enamel.inset(2.), 1.5, rgba(PAPER, 230));
+        c.stencil(
+            "UNDER ATTACK",
+            [r.x + r.w * 0.5, r.y + 8.],
+            28.,
+            rgba(PAPER, 255),
+            Align::Centre,
+        );
+        let mut by = invaders
+            .iter()
+            .map(|&n| name(n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let columns = ((w - 30.) / 7.8) as usize;
+        if by.chars().count() > columns {
+            by = format!("{} NATIONS", invaders.len());
+        }
+        c.text(
+            format!("by {by}"),
+            [r.x + r.w * 0.5, r.y + 43.],
+            Face::Figures,
+            13.,
+            rgba(PAPER, 255),
+            Align::Centre,
+        );
+        c.hit(r, Action::Goto(invaders[0]));
+        y += 76.;
+    }
+    if spent {
+        let r = Rect::new(x, y, w, 48.);
+        c.paper(r, Sheet::Telegram, Edge::Torn, 62);
+        if flash {
+            c.fill(r.inset(3.), [176, 30, 20, 60]);
+        }
+        c.stencil(
+            "COMMITTED TROOPS SPENT",
+            [r.x + r.w * 0.5, r.y + 3.],
+            17.,
+            rgba(RED, 255),
+            Align::Centre,
+        );
+        c.text(
+            "Push the lever up, or our land goes undefended",
+            [r.x + r.w * 0.5, r.y + 24.],
+            Face::Figures,
+            11.,
+            rgba(INK, 255),
+            Align::Centre,
+        );
+        y += 48.;
+    }
+    // One warning for each attacker and weapon, however many warheads.
+    let mut inbound: Vec<(NationId, StrikeKind, bool, NationId, u64, u32)> = Vec::new();
+    for strike in world.strikes() {
+        let ours = strike.victim == Some(PLAYER);
+        let mirv = strike.kind == StrikeKind::Mirv;
+        if strike.owner == PLAYER || !(ours || mirv) {
+            continue;
+        }
+        let victim = strike.victim.unwrap_or(PLAYER);
+        match inbound
+            .iter_mut()
+            .find(|i| (i.0, i.1, i.3) == (strike.owner, strike.kind, victim))
+        {
+            Some(i) => {
+                i.4 = i.4.min(strike.arrives);
+                i.5 += 1;
+            }
+            None => inbound.push((strike.owner, strike.kind, ours, victim, strike.arrives, 1)),
+        }
+    }
+    inbound.sort_by_key(|i| (!i.2, i.4));
+    for (by, kind, ours, victim, arrives, count) in inbound.into_iter().take(3) {
+        let eta = arrives
+            .saturating_sub(world.tick())
+            .div_ceil(u64::from(TICKS_PER_SECOND));
+        let what = match kind {
+            StrikeKind::Missile => "MISSILE",
+            StrikeKind::Nuke => "NUKE",
+            StrikeKind::Mirv => "MIRV",
+        };
+        let many = if count > 1 {
+            format!("{count} WARHEADS")
+        } else {
+            what.to_string()
+        };
+        if ours {
+            let r = Rect::new(x, y, w, 66.);
+            c.hazard(r, 255);
+            let face = r.inset(8.);
+            c.fill(
+                face,
+                rgba(if flash { [30, 18, 12] } else { [138, 24, 18] }, 255),
+            );
+            c.frame(face.inset(2.), 1., rgba(PAPER, 210));
+            c.stencil(
+                &format!("{many} INBOUND"),
+                [face.x + 12., face.y + 5.],
+                21.,
+                rgba(PAPER, 255),
+                Align::Left,
+            );
+            c.figure(
+                format!("from {}", name(by)),
+                [face.x + 12., face.y + 33.],
+                11.,
+                PAPER,
+                Align::Left,
+            );
+            c.figure(
+                format!("{eta}s"),
+                [face.x + face.w - 10., face.y + 6.],
+                34.,
+                [255, 214, 120],
+                Align::Right,
+            );
+            y += 70.;
+        } else {
+            let r = Rect::new(x, y, w, 30.);
+            c.fill(r, rgba([34, 22, 16], 245));
+            c.frame(r.inset(2.), 1., rgba(PAPER, 200));
+            c.stencil(
+                &format!(
+                    "{} FIRES {what} AT {} \u{2022} {eta}S",
+                    name(by),
+                    name(victim)
+                ),
+                [r.x + r.w * 0.5, r.y + 5.],
+                13.,
+                rgba(PAPER, 255),
+                Align::Centre,
+            );
+            y += 34.;
+        }
+    }
+    telegrams(session, c, x, w, y);
+}
+
+fn telegrams(session: &Session, c: &mut Canvas, x: f32, w: f32, mut y: f32) {
+    let world = &session.world;
+    let offers = world
+        .nations()
+        .iter()
+        .filter(|n| n.alive && n.id != PLAYER)
+        .filter_map(|n| {
+            let (by, lapses) = world.relation(PLAYER, n.id).offer?;
+            (by == n.id).then_some((n, lapses))
+        });
+    let w = w.min(350.);
+    let x = x + (w.max(350.) - w) * 0.5;
+    for (nation, lapses) in offers.take(2) {
+        let r = Rect::new(x + 18., y + 4., w - 36., 98.);
+        c.paper(r, Sheet::Telegram, Edge::Torn, 70 + u32::from(nation.id));
+        c.pin([r.x + r.w * 0.5, r.y + 3.]);
+        c.worn("TELEGRAM", [r.x + 12., r.y + 7.], 13., INK);
+        let left = lapses.saturating_sub(world.tick()) / u64::from(TICKS_PER_SECOND);
+        c.figure(
+            format!("{left}s"),
+            [r.x + r.w - 12., r.y + 8.],
+            12.,
+            RED,
+            Align::Right,
+        );
+        swatch(c, [r.x + 12., r.y + 32.], 10., nation.id);
+        let renewal = world.allied(PLAYER, nation.id);
+        c.worn(
+            format!(
+                "{} {}",
+                nation.name.to_uppercase(),
+                if renewal {
+                    "WISHES TO RENEW"
+                } else {
+                    "PROPOSES ALLIANCE"
+                }
+            ),
+            [r.x + 28., r.y + 30.],
+            13.,
+            INK,
+        );
+        let terms = if world.at_war(PLAYER, nation.id) {
+            "Accepting ends the war between us."
+        } else if renewal {
+            "Neither attacks the other for longer."
+        } else {
+            "Neither may attack the other meanwhile."
+        };
+        c.typed(terms, [r.x + 12., r.y + 47.], 11., INK);
+        let half = (r.w - 34.) * 0.5;
+        for (i, (text, command)) in [
+            ("ACCEPT", Command::AcceptAlliance { from: nation.id }),
+            ("DECLINE", Command::RejectAlliance { from: nation.id }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            button(
+                c,
+                Rect::new(r.x + 12. + i as f32 * (half + 10.), r.y + 65., half, 24.),
+                Style::Plain,
+                Label {
+                    text,
+                    refused: check(world, PLAYER, &command).err().map(|e| e.to_string()),
+                    ..Label::default()
+                },
+                Action::Order(command),
+            );
+        }
+        y += 108.;
+    }
+}
+
+pub fn stamp_row(c: &mut Canvas, at: [f32; 2], stamps: &[(&str, [u8; 3])]) {
+    let mut x = at[0];
+    for (i, &(text, color)) in stamps.iter().enumerate() {
+        let w = text.len() as f32 * 10. + 16.;
+        let tilt = if i % 2 == 0 { -0.07 } else { 0.05 };
+        c.stamp(text, [x + w * 0.5, at[1]], 14., color, tilt, 235);
+        x += w + 8.;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lever_reaches_both_ends_of_its_slot() {
+        let track = Rect::new(0., 100., 40., 222.);
+        assert_eq!(lever_value(track, 0.), 100);
+        assert_eq!(lever_value(track, 111.), 100);
+        assert_eq!(lever_value(track, 311.), 1);
+        assert_eq!(lever_value(track, 900.), 1);
+        assert_eq!(lever_value(track, 211.), 51);
+    }
+
+    #[test]
+    fn furniture_does_not_overlap_at_the_sizes_supported() {
+        for size in [[960., 680.], [1360., 800.], [1920., 1080.], [2194., 1234.]] {
+            let l = Layout::new(size, 32);
+            let all = [
+                l.ledger, l.board, l.lever, l.keys, l.chart, l.tray, l.tape, l.dossier,
+            ];
+            for (i, a) in all.iter().enumerate() {
+                assert!(a.x >= 0. && a.y >= 0. && a.x + a.w <= size[0] && a.y + a.h <= size[1]);
+                for b in &all[i + 1..] {
+                    assert!(!a.overlaps(b), "{size:?}: {a:?} over {b:?}");
+                }
+            }
+            assert!(l.lever.h >= 200. && l.dossier.h >= 376.);
+        }
+    }
+}

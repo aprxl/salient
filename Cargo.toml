@@ -1,0 +1,31 @@
+# The vendored engine declares its own workspace (which holds atomos), so it is
+# excluded here rather than edited.
+[workspace]
+members = ["crates/sim"]
+exclude = ["vendor/atomic"]
+
+[package]
+name = "salient"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[dependencies]
+salient-sim = { path = "crates/sim" }
+atomic = { path = "vendor/atomic" }
+atomos = { path = "vendor/atomic/vendor/atomos", features = ["test-support"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+pollster = "0.4"
+# Sound output and decoding of the OGG and MP3 recordings; the mixing is ours.
+rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3"] }
+wgpu = "29.0.4"
+winit = "0.30.13"
+
+# Keep debug runs usable.
+[profile.dev.package.salient-sim]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,2 @@
+# Keep the engine snapshot byte-for-byte as copied.
+vendor/** -text
