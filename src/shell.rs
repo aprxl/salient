@@ -323,6 +323,7 @@ impl Shell {
         table.camera.update(dt);
         if matches!(self.state.screen, Screen::Match | Screen::Ground) {
             session.advance(dt);
+            session.danger.stamp(time);
         }
         if self.state.screen != Screen::Replay && std::mem::take(&mut self.relay) {
             table.world.reload_territory(queue, session.territory());
@@ -804,7 +805,12 @@ impl Shell {
 
     pub fn act(&mut self, action: Action) {
         match action {
-            Action::Select(_) | Action::Goto(_) | Action::GotoUnit(_) | Action::ClosePanel => {
+            Action::Select(_)
+            | Action::Goto(_)
+            | Action::GotoCell(_)
+            | Action::NextDanger
+            | Action::GotoUnit(_)
+            | Action::ClosePanel => {
                 self.sound.touch(Touch::Paper);
             }
             Action::Menu => self.sound.touch(Touch::Switch),
@@ -916,6 +922,26 @@ impl Shell {
                     self.look_at_nation(id);
                 }
             }
+            Action::GotoCell(cell) => {
+                if let Some(session) = &self.session {
+                    let at = adapter::cell_position(&session.world, cell);
+                    if let Some(table) = &mut self.table {
+                        table.camera.look_at(at);
+                    }
+                }
+            }
+            Action::NextDanger => {
+                let spots: Vec<[f32; 2]> = self.session.as_ref().map_or(Vec::new(), |s| {
+                    s.danger.invasions.iter().map(|i| i.anchor).collect()
+                });
+                if let (false, Some(table)) = (spots.is_empty(), &mut self.table) {
+                    table
+                        .camera
+                        .look_at(spots[self.state.danger_next % spots.len()]);
+                    self.state.danger_next += 1;
+                }
+            }
+            Action::Explain => {}
             Action::ClosePanel => self.state.selection = Selection::None,
             Action::GotoUnit(id) => {
                 let at = self

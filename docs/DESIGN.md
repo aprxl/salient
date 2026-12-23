@@ -505,7 +505,40 @@ A building that shoots down incoming strikes to protect what matters.
   in the air: no damage, no wasteland, and the attacker's gold is spent.
 - The strike preview shows the attacker the chance of being stopped.
 
-## 16. Later
+## 16. Play-test decisions, second build [April]
+
+These override earlier sections where they differ.
+
+**Missiles are a staple, not a rarity.** Once silos stand, missiles fly in every
+serious war, and air defence matters because of it.
+- A lone silo reloads a missile in 45 s, and never takes more than a minute.
+- Silos close together (cluster radius) reload faster: 45 s divided by
+  1 + 0.25 for each other working silo in reach, counting four at most. That is
+  45, 36, 30, 26 and 22 s for one to five silos. Nukes (90 s alone) speed up by
+  the same rule. A MIRV still spends the whole cluster for 300 s.
+- A missile costs 2,200 gold instead of 1,800.
+- AI nations fire as part of an attack, keep firing while it lasts, try to
+  overwhelm weak air defence, and build Flak Towers in answer.
+
+**Prices let everyone keep building.** The next level of a kind costs the first
+price times 1 + 0.35 n, in a straight line instead of a square.
+
+**Prices follow your size.** A nation smaller than it once was, or smaller than
+the average living nation, builds and upgrades cheaper: the price is multiplied
+by its land over the larger of those two, never below one half. It applies to
+buildings, not to units or strikes. The interface names the discount and why.
+
+**Danger is impossible to miss.**
+- Every front where the player is being invaded carries a large warning sign on
+  the map, naming the invader, in their colour, pointing the way they push. The
+  attacked stretch of border is marked too.
+- Every strike bound for the player's land shows where it will hit, at the true
+  blast size, with the weapon, the sender and a countdown. The missile and its
+  path are easy to follow at any zoom.
+- When the place is off screen, a sign at that edge of the screen points to it,
+  and a click goes there. The pocket map shows both.
+
+## 17. Later
 
 Grease-pencil attack arrows shared with allies, river thaw cycles, sandstorms,
 saved games.

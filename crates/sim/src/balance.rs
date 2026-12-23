@@ -167,10 +167,17 @@ pub const NAVIGABLE_CELLS: u32 = 60;
 pub const CLUSTER_RADIUS: u32 = 18;
 /// Cluster bonus to the main effect.
 pub const CLUSTER_BONUS: f32 = 0.5;
-/// Prices rise with the square of `1 + this * n`, where n counts every level
-/// of the kind the nation already has, so that stacking one thing pays less
-/// and less, whether by building more or upgrading.
-pub const COST_GROWTH: f64 = 0.3;
+/// The next level of a kind costs the first price times `1 + this * n`, where
+/// n counts every level of the kind the nation already has, so that stacking
+/// one thing pays less and less, whether by building more or upgrading.
+pub const COST_GROWTH: f64 = 0.35;
+/// A nation smaller than its own peak, or than the average living nation,
+/// never builds for less than this share of the price.
+pub const PRICE_CUT_FLOOR: f32 = 0.5;
+/// The cut for being smaller than average starts this long into the match...
+pub const SMALL_CUT_FROM_TICKS: u64 = 60 * TICKS_PER_SECOND as u64;
+/// ...and is whole this much later.
+pub const SMALL_CUT_FADE_TICKS: u64 = 30 * TICKS_PER_SECOND as u64;
 /// An upgrade costs this much of what a new building would.
 pub const UPGRADE_COST: f64 = 0.8;
 /// Chance a level 1 building survives capture.
@@ -214,7 +221,7 @@ pub const OUTPOST_HOLD: f32 = 2.0;
 
 /// How many times the base price the next level costs after `n` of them.
 pub fn price_factor(n: u32) -> f64 {
-    (1.0 + COST_GROWTH * f64::from(n)).powi(2)
+    1.0 + COST_GROWTH * f64::from(n)
 }
 
 /// Gold price of the first building of a kind.
@@ -419,7 +426,7 @@ pub const WARSHIP_COAST_RANGE: i64 = 10;
 
 // ---- Strikes (design section 7) ----
 
-pub const MISSILE_PRICE: f64 = 1_800.0;
+pub const MISSILE_PRICE: f64 = 2_200.0;
 pub const NUKE_PRICE: f64 = 6_000.0;
 /// A MIRV costs the larger of this and [`MIRV_SHARE`] of the storage cap.
 pub const MIRV_FLOOR: f64 = 30_000.0;
@@ -427,10 +434,15 @@ pub const MIRV_SHARE: f64 = 0.9;
 /// Cells a level 1 silo reaches, and more per level. MIRVs reach anywhere.
 pub const SILO_RANGE: f32 = 160.0;
 pub const SILO_RANGE_PER_LEVEL: f32 = 80.0;
-/// Seconds.
-pub const MISSILE_RELOAD: u64 = 400;
+/// Seconds a lone silo takes to reload.
+pub const MISSILE_RELOAD: u64 = 45;
 pub const NUKE_RELOAD: u64 = 90;
 pub const MIRV_RELOAD: u64 = 300;
+/// Each other working silo within [`CLUSTER_RADIUS`] divides a missile or nuke
+/// reload by this much more...
+pub const SILO_GROUP_BONUS: f32 = 0.25;
+/// ...counting this many at most.
+pub const SILO_GROUP_MOST: usize = 4;
 /// Cells per second.
 pub const MISSILE_SPEED: f32 = 60.0;
 pub const NUKE_SPEED: f32 = 45.0;

@@ -99,6 +99,8 @@ pub struct Nation {
     pub commitment: u8,
     /// Owned cells.
     pub land: u32,
+    /// The most cells it has owned since the match began.
+    pub(crate) peak_land: u32,
     /// Troop count when the current war began; `None` at peace.
     pub baseline: Option<f32>,
     /// Where to put the label, in cell coordinates. Inside the largest
@@ -530,7 +532,7 @@ impl World {
         for n in &self.nations {
             mix(&mut hash, u64::from(n.troops.to_bits()));
             mix(&mut hash, n.gold.to_bits());
-            mix(&mut hash, u64::from(n.land));
+            mix(&mut hash, u64::from(n.land) | u64::from(n.peak_land) << 32);
             mix(&mut hash, u64::from(n.commitment));
             mix(&mut hash, u64::from(n.weariness.to_bits()));
             mix(&mut hash, u64::from(n.baseline.map_or(0, f32::to_bits)));

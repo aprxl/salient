@@ -446,8 +446,29 @@ fn a_strike_on_us_raises_the_alarm() {
     let shouted = panes
         .iter()
         .flatten()
-        .any(|op| matches!(op, Op::Text { text, .. } if text.ends_with("INBOUND")));
-    assert!(shouted, "no INBOUND plate");
+        .any(|op| matches!(op, Op::Text { text, .. } if text.starts_with("INCOMING")));
+    assert!(shouted, "no INCOMING plate");
+}
+
+#[test]
+fn under_attack_goes_to_each_front_in_turn() {
+    let Some(mut rig) = Rig::new() else { return };
+    rig.start(2, 500.);
+    let danger = &mut rig.session().danger;
+    danger.invasions.clear();
+    for x in [200., 440.] {
+        danger
+            .invasions
+            .push(crate::game::danger::Invasion::at([x, 200.]));
+    }
+    rig.shell.camera_mut().unwrap().set_zoom(0.1);
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        rig.shell.act(Action::NextDanger);
+        seen.push(rig.shell.camera_mut().unwrap().focus()[0]);
+    }
+    assert!(seen[0] < seen[1], "{seen:?}");
+    assert_eq!(seen[0], seen[2]);
 }
 
 #[test]

@@ -465,15 +465,8 @@ impl Builder<'_> {
         }
         let t = t.max(0.);
         let heights = self.heights;
-        let (a, b) = (heights.world(arc.from, 1.), heights.world(arc.to, 0.3));
-        let rise = 10. + length(arc.from, arc.to) * 0.2;
-        let point = move |t: f32| {
-            [
-                lerp(a[0], b[0], t),
-                lerp(a[1], b[1], t) + 4. * rise * t * (1. - t),
-                lerp(a[2], b[2], t),
-            ]
-        };
+        let b = heights.world(arc.to, 0.3);
+        let point = move |t: f32| flight_point(heights, arc.from, arc.to, false, t);
         let nuke = arc.warhead == Warhead::Nuke;
         self.sprite(
             RETICLE,
@@ -522,32 +515,16 @@ impl Builder<'_> {
     }
 
     fn mirv(&mut self, mirv: &super::types::Mirv) {
-        /// Share of the flight before the bus splits.
-        const SPLIT: f32 = 0.62;
         let flight = mirv.flight.max(0.1);
-        let split_at = mirv.launched + flight * SPLIT;
+        let split_at = mirv.launched + flight * MIRV_SPLIT;
         let last = mirv.warheads.iter().fold(0f32, |m, w| m.max(w.delay));
         if self.now < mirv.launched || self.now > mirv.launched + flight + last + BURNT_OUT {
             return;
         }
         let heights = self.heights;
-        let start = heights.world(mirv.from, 1.);
         let target = heights.world(mirv.to, 0.4);
-        let apex = 55. + length(mirv.from, mirv.to) * 0.08;
-        // Above and a little short of the target.
-        let split = [
-            lerp(start[0], target[0], 0.82),
-            apex,
-            lerp(start[2], target[2], 0.82),
-        ];
-        let bus = move |t: f32| {
-            let up = (t * std::f32::consts::FRAC_PI_2).sin();
-            [
-                lerp(start[0], split[0], t),
-                lerp(start[1], split[1], up),
-                lerp(start[2], split[2], t),
-            ]
-        };
+        let split = flight_point(heights, mirv.from, mirv.to, true, MIRV_SPLIT);
+        let bus = move |t: f32| flight_point(heights, mirv.from, mirv.to, true, t * MIRV_SPLIT);
         let spread = mirv
             .warheads
             .iter()
@@ -564,7 +541,7 @@ impl Builder<'_> {
                 0.,
             );
         }
-        let t = (self.now - mirv.launched) / (flight * SPLIT);
+        let t = (self.now - mirv.launched) / (flight * MIRV_SPLIT);
         if t < 1. {
             self.trail(&bus, (t - 0.7).max(0.), t, Line::Trail, 2.6);
             let at = bus(t);
@@ -577,7 +554,9 @@ impl Builder<'_> {
         if linger > 0. {
             self.trail(&bus, 1. - 0.7 * linger, 1., Line::Trail, 2.6 * linger);
         }
-        self.sprite(FLASH, split, split_at, [0.; 2], 34., 0, 0.);
+        // A sharp crack in the sky, and soon over: the ground below is what
+        // has to be read now. Born a little old, it starts near full size.
+        self.sprite(FLASH, split, split_at - 0.2, [0.; 2], 5., 0, 0.);
         for i in 0..11 {
             let a = i as f32 / 11. * std::f32::consts::TAU + unit(i, 1, 9) * 0.9;
             let r = 1. + 4. * unit(i, 2, 9);
@@ -597,11 +576,20 @@ impl Builder<'_> {
         }
         // The carpet is one event: a flash and two waves across the whole
         // target, then columns that stand long after.
+        // `flight` ends where the sim breaks the carrier up, and the warheads
+        // come down a while later. Nothing is lit until the first one lands:
+        // until then the ground has to be read.
         let impact = mirv.launched + flight;
-        if self.now >= impact {
+        let first = mirv
+            .warheads
+            .iter()
+            .map(|w| w.delay)
+            .fold(f32::MAX, f32::min);
+        let landing = impact + if first == f32::MAX { 0. } else { first };
+        if self.now >= landing {
             let reach = spread + mirv.radius;
-            self.sprite(SCORCH, target, impact, [0.; 2], reach * 1.1, 0, 0.5);
-            self.sprite(SHOCK, target, impact, [0.; 2], reach * 2.1, 0, 0.);
+            self.sprite(SCORCH, target, landing, [0.; 2], reach * 1.1, 0, 0.5);
+            self.sprite(SHOCK, target, landing, [0.; 2], reach * 2.1, 0, 0.);
         }
         for (i, warhead) in mirv.warheads.iter().enumerate() {
             let arrive = mirv.launched + flight + warhead.delay;
@@ -650,11 +638,57 @@ impl Builder<'_> {
                 );
             }
         }
-        let flare = impact + 0.1;
+        let flare = landing + 0.1;
         if self.now >= flare {
             let high = [target[0], target[1] + spread * 0.4, target[2]];
             self.sprite(FLASH, high, flare, [0.; 2], spread * 1.4, 0, 0.2);
         }
+    }
+}
+
+/// Share of a MIRV's flight before the bus splits.
+const MIRV_SPLIT: f32 = 0.62;
+
+/// Where a strike is, `t` of the way from launch to impact. A MIRV climbs to
+/// where it splits and then comes down.
+pub fn flight_point(
+    heights: &Heightfield,
+    from: [f32; 2],
+    to: [f32; 2],
+    mirv: bool,
+    t: f32,
+) -> [f32; 3] {
+    if !mirv {
+        let (a, b) = (heights.world(from, 1.), heights.world(to, 0.3));
+        let rise = 10. + length(from, to) * 0.2;
+        return [
+            lerp(a[0], b[0], t),
+            lerp(a[1], b[1], t) + 4. * rise * t * (1. - t),
+            lerp(a[2], b[2], t),
+        ];
+    }
+    let (start, target) = (heights.world(from, 1.), heights.world(to, 0.4));
+    // Above and a little short of the target.
+    let split = [
+        lerp(start[0], target[0], 0.82),
+        55. + length(from, to) * 0.08,
+        lerp(start[2], target[2], 0.82),
+    ];
+    if t <= MIRV_SPLIT {
+        let k = t / MIRV_SPLIT;
+        let up = (k * std::f32::consts::FRAC_PI_2).sin();
+        [
+            lerp(start[0], split[0], k),
+            lerp(start[1], split[1], up),
+            lerp(start[2], split[2], k),
+        ]
+    } else {
+        let k = (t - MIRV_SPLIT) / (1. - MIRV_SPLIT);
+        [
+            lerp(split[0], target[0], k),
+            lerp(split[1], target[1], k * k),
+            lerp(split[2], target[2], k),
+        ]
     }
 }
 

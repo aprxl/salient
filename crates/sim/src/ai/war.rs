@@ -601,6 +601,8 @@ fn open(ctx: &mut Ctx, me: &mut Mind, running: usize) -> Option<u8> {
     if !ctx.order(me.id, Command::Attack { target }) {
         return None;
     }
+    // The guns open the front.
+    me.next_strike = 0;
     me.last_progress = me.last_progress.max(tick.saturating_sub(60 * SECOND));
     let theirs = ctx.board.get(target);
     let name = world.nation(target)?.name;

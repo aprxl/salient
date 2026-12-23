@@ -62,6 +62,15 @@ impl BuildingKind {
     }
 }
 
+/// Why a nation builds more cheaply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriceCut {
+    /// It holds less ground than it once did.
+    LostLand,
+    /// It is smaller than the average living nation.
+    SmallNation,
+}
+
 /// Never reused within a match.
 pub type BuildingId = u32;
 
@@ -122,9 +131,44 @@ impl World {
     }
 
     /// Price of `nation`'s next building of `kind`, rising with every level of
-    /// that kind it has.
+    /// that kind it has, less any cut for its size.
     pub fn build_cost(&self, nation: NationId, kind: BuildingKind) -> f64 {
-        (building_cost(kind) * price_factor(self.levels(nation, kind))).round()
+        let full = building_cost(kind) * price_factor(self.levels(nation, kind));
+        (full * f64::from(self.price_scale(nation))).round()
+    }
+
+    /// What building and upgrading prices are multiplied by: below 1 for a
+    /// nation that has lost ground or is smaller than most.
+    pub fn price_scale(&self, nation: NationId) -> f32 {
+        self.price_cut(nation).map_or(1.0, |(scale, _)| scale)
+    }
+
+    /// Why prices are cut, if they are.
+    pub fn price_scale_reason(&self, nation: NationId) -> Option<PriceCut> {
+        self.price_cut(nation).map(|(_, why)| why)
+    }
+
+    /// The deeper of the two cuts. No look at the map: it is asked often.
+    fn price_cut(&self, nation: NationId) -> Option<(f32, PriceCut)> {
+        let n = self.nation(nation).filter(|n| n.alive && n.land > 0)?;
+        let land = n.land as f32;
+        let lost = land / n.peak_land.max(n.land) as f32;
+        let living = self.nations.iter().filter(|o| o.alive && o.land > 0);
+        let (count, total) = living.fold((0u32, 0u64), |(count, total), o| {
+            (count + 1, total + u64::from(o.land))
+        });
+        let average = total as f32 / count as f32;
+        // Eased in once the opening scramble has had time to sort itself out.
+        let since = self.tick.saturating_sub(SMALL_CUT_FROM_TICKS);
+        let fade = (since as f32 / SMALL_CUT_FADE_TICKS as f32).min(1.0);
+        let small = 1.0 - fade * (1.0 - (land / average).min(1.0));
+        let (scale, why) = if lost <= small {
+            (lost, PriceCut::LostLand)
+        } else {
+            (small, PriceCut::SmallNation)
+        };
+        // A sliver of a cut is no cut: it would only make the label flicker.
+        (scale < 0.99).then_some((scale.max(PRICE_CUT_FLOOR), why))
     }
 
     /// Price of the next level, if the building can have one.

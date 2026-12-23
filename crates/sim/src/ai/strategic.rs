@@ -1,7 +1,10 @@
 //! Tanks, warships and strikes: what gold buys once the realm is built.
 
 use crate::Verdict;
-use crate::balance::{OUTPOST_RADIUS, TANK_RADIUS, WARSHIP_RANGE};
+use crate::balance::{
+    FLAK_MISSILE, FLAK_NUKE, FLAK_RADIUS, OUTPOST_RADIUS, SILO_RANGE, SILO_RANGE_PER_LEVEL,
+    TANK_RADIUS, WARSHIP_RANGE,
+};
 use crate::command::{Command, Refusal, check};
 use crate::state::{NationId, Target, World};
 use crate::systems::buildings::{BuildingId, BuildingKind};
@@ -13,8 +16,9 @@ use super::{Ctx, Mind, Stance};
 
 /// Enemy buildings considered as aiming points.
 const AIMS: usize = 24;
-/// Ticks a nation waits between one bombardment and the next.
-const STRIKE_PAUSE: u64 = 75 * crate::balance::TICKS_PER_SECOND as u64;
+/// Every how many openings a nation with the silos for it saves for a nuke
+/// instead of firing.
+const SAVING: u64 = 5;
 
 /// The nation most worth hurting now, if any.
 pub(super) fn enemy(ctx: &Ctx, me: &Mind, threat: Option<Threat>) -> Option<NationId> {
@@ -80,11 +84,16 @@ pub(super) fn hoarding(ctx: &Ctx, me: &Mind) -> bool {
 pub(super) fn think(ctx: &mut Ctx, me: &mut Mind, threat: Option<Threat>) {
     // A novice finds the launch keys very late in the day.
     let armed = me.skill.strikes || ctx.board.seconds > 1500.0;
-    if !armed || !me.thoughts.is_multiple_of(3) {
+    if !armed {
         return;
     }
     if hoarding(ctx, me) {
-        launch_mirv(ctx, me);
+        if me.thoughts.is_multiple_of(3) {
+            launch_mirv(ctx, me);
+        }
+        return;
+    }
+    if ctx.board.get(me.id).count(BuildingKind::Silo) == 0 || ctx.world.tick() < me.next_strike {
         return;
     }
     let Some(target) = enemy(ctx, me, threat) else {
@@ -99,9 +108,9 @@ fn backfires(ctx: &Ctx, me: NationId, cell: u32, radius: u32) -> bool {
     let (width, height) = (world.map().width as i32, world.map().height as i32);
     let (x, y) = (cell as i32 % width, cell as i32 / width);
     let r = radius as i32;
-    let step = (r / 3).max(2) as usize;
-    (-r..=r).step_by(step).any(|dy| {
-        (-r..=r).step_by(step).any(|dx| {
+    // Every cell: a sliver of an ally's land is a betrayal all the same.
+    (-r..=r).any(|dy| {
+        (-r..=r).any(|dx| {
             let (nx, ny) = (x + dx, y + dy);
             if dx * dx + dy * dy > r * r || nx < 0 || ny < 0 || nx >= width || ny >= height {
                 return false;
@@ -112,15 +121,30 @@ fn backfires(ctx: &Ctx, me: NationId, cell: u32, radius: u32) -> bool {
     })
 }
 
-/// The best aiming point on `target` for this weapon, with its worth. What
-/// stands near our own frontier counts for most: hitting it opens a push.
-fn aim(ctx: &Ctx, me: &Mind, target: NationId, kind: StrikeKind) -> Option<(f32, u32)> {
+/// A place worth a strike.
+#[derive(Clone, Copy)]
+struct Aim {
+    worth: f32,
+    cell: u32,
+    /// Chance that a tower of theirs bursts it.
+    stopped: f32,
+}
+
+/// The aiming points on `target` for this weapon, the best first. What stands
+/// near our own frontier counts for most: hitting it opens a push.
+fn aims(ctx: &Ctx, me: &Mind, target: NationId, kind: StrikeKind) -> Vec<Aim> {
     let world = ctx.world;
     let theirs: Vec<(u32, BuildingKind, u32)> = world
         .buildings()
         .iter()
         .filter(|b| b.owner == target)
         .map(|b| (b.cell, b.kind, b.level))
+        .collect();
+    let towers: Vec<(u32, u32)> = world
+        .buildings()
+        .iter()
+        .filter(|b| b.owner == target && b.kind == BuildingKind::FlakTower && b.active())
+        .map(|b| (b.cell, b.level))
         .collect();
     let radius = world.strike_quote(me.id, kind, None).radius;
     let step = theirs.len().div_ceil(AIMS).max(1);
@@ -140,7 +164,7 @@ fn aim(ctx: &Ctx, me: &Mind, target: NationId, kind: StrikeKind) -> Option<(f32,
             })
             .collect()
     };
-    let mut best: Option<(f32, u32)> = None;
+    let mut found = Vec::new();
     for &(cell, ..) in theirs.iter().step_by(step) {
         let close = frontier
             .iter()
@@ -151,6 +175,7 @@ fn aim(ctx: &Ctx, me: &Mind, target: NationId, kind: StrikeKind) -> Option<(f32,
             .map(|&(_, k, level)| {
                 let weight = match k {
                     BuildingKind::Outpost if close => 5.0,
+                    BuildingKind::FlakTower if close => 4.0,
                     BuildingKind::Silo => 4.0,
                     BuildingKind::City | BuildingKind::Base => 2.0,
                     BuildingKind::Bank | BuildingKind::Factory => 1.5,
@@ -160,28 +185,74 @@ fn aim(ctx: &Ctx, me: &Mind, target: NationId, kind: StrikeKind) -> Option<(f32,
             })
             .sum::<f32>()
             * if close { 2.5 } else { 1.0 };
-        // Towers only ever take worth away, so only a likely best is asked
-        // about: the question is not a cheap one.
-        if best.is_some_and(|b| worth <= b.0) {
+        // What the best tower watching there would do about it.
+        let mut stopped: f32 = 0.0;
+        for &(tower, level) in &towers {
+            if ctx.geo.distance(tower, cell) <= FLAK_RADIUS as f32 + radius as f32 * 0.7 {
+                let by = level.clamp(1, 3) as usize - 1;
+                stopped = stopped.max(match kind {
+                    StrikeKind::Missile => FLAK_MISSILE[by],
+                    StrikeKind::Nuke => FLAK_NUKE[by],
+                    StrikeKind::Mirv => 0.0,
+                });
+            }
+        }
+        // A sure interception is money thrown away, and a nuke is too dear to
+        // risk on much of one. Weak cover is there to be broken through.
+        if stopped >= 0.99 || (kind == StrikeKind::Nuke && stopped > 0.3) {
             continue;
         }
-        let stopped = world.stop_chance(me.id, kind, cell);
-        // A nuke is too dear to throw at a tower.
-        if kind == StrikeKind::Nuke && stopped > 0.0 {
-            continue;
-        }
-        let worth = worth * (1.0 - stopped) * (1.0 - stopped);
-        if best.is_none_or(|b| worth > b.0)
-            && check(world, me.id, &Command::Strike { kind, cell }).is_ok()
-            // With room to spare: borders move while it flies.
-            && !backfires(ctx, me.id, cell, radius + radius / 2)
-            // An ally caught in it would make a traitor of us.
-            && world.strike_quote(me.id, kind, Some(cell)).betrays.is_none()
-        {
-            best = Some((worth, cell));
-        }
+        found.push(Aim {
+            worth: worth * (1.0 - 0.7 * stopped),
+            cell,
+            stopped,
+        });
     }
-    best
+    found.sort_by(|a, b| b.worth.total_cmp(&a.worth).then(a.cell.cmp(&b.cell)));
+    found
+}
+
+/// Whether a strike on `aim` may be sent, and would hurt nobody we mind.
+fn clear(ctx: &Ctx, me: &Mind, kind: StrikeKind, cell: u32, radius: u32) -> bool {
+    let world = ctx.world;
+    check(world, me.id, &Command::Strike { kind, cell }).is_ok()
+        // With room to spare: borders move while it flies. An ally caught in
+        // it would make a traitor of us.
+        && !backfires(ctx, me.id, cell, radius + radius / 2)
+}
+
+/// Gold this nation has already spoken for in this tick's orders.
+fn spoken_for(ctx: &Ctx, me: NationId) -> f64 {
+    let world = ctx.world;
+    ctx.out
+        .iter()
+        .filter(|(id, _)| *id == me)
+        .map(|&(_, command)| match command {
+            Command::Build { kind, .. } => world.build_cost(me, kind),
+            Command::Upgrade { id } => world.upgrade_cost(id).unwrap_or(0.0),
+            Command::BuyUnit { kind, .. } => f64::from(world.unit_offer(me, kind).price),
+            _ => 0.0,
+        })
+        .sum()
+}
+
+/// Our loaded silos: where each stands and how far it throws.
+fn loaded(world: &World, me: NationId, kind: StrikeKind) -> Vec<(u32, f32)> {
+    world
+        .buildings()
+        .iter()
+        .filter(|b| {
+            b.owner == me
+                && b.kind == BuildingKind::Silo
+                && b.active()
+                && b.reload_until <= world.tick()
+                && (kind == StrikeKind::Missile || b.clustered)
+        })
+        .map(|b| {
+            let range = SILO_RANGE + SILO_RANGE_PER_LEVEL * b.level.saturating_sub(1) as f32;
+            (b.cell, range)
+        })
+        .collect()
 }
 
 fn launch_mirv(ctx: &mut Ctx, me: &mut Mind) {
@@ -233,32 +304,110 @@ fn strike(ctx: &mut Ctx, me: &mut Mind, target: NationId) {
     let Some(nation) = world.nation(me.id) else {
         return;
     };
-    if ctx.board.get(me.id).count(BuildingKind::Silo) == 0 || world.tick() < me.next_strike {
-        return;
-    }
-    // Missiles are for a war being fought, not for every reload.
+    // Strikes are for a war being fought, not for every reload.
     let fighting = world.at_war(me.id, target);
     let runaway = target == ctx.board.leader && ctx.board.leader_share > 0.4;
     if !fighting && !runaway {
         return;
     }
     let name = world.nation(target).map_or("", |n| n.name);
-    for kind in [StrikeKind::Nuke, StrikeKind::Missile] {
-        // Keep some back for the rest of the realm.
-        let price = world.strike_price(me.id, kind);
-        if nation.gold < price * if me.skill.strikes { 2.0 } else { 8.0 } {
-            continue;
-        }
-        if let Some((worth, cell)) = aim(ctx, me, target, kind)
-            && worth >= 8.0
-            && ctx.order(me.id, Command::Strike { kind, cell })
+    let mut gold = nation.gold - spoken_for(ctx, me.id);
+    let pause = u64::from(me.skill.strike_pause) * u64::from(crate::balance::TICKS_PER_SECOND);
+    let announce = |me: &mut Mind| {
+        me.next_strike = world.tick() + pause;
+        me.salvos += 1;
+        me.say(Stance::Attacking, Some(target), || {
+            format!("Bombarding {name}: its works are within range")
+        });
+    };
+
+    // A nuke when the silos and the money are there for one.
+    let nuke = world.strike_price(me.id, StrikeKind::Nuke);
+    let grouped = world.has_cluster(me.id, BuildingKind::Silo);
+    if grouped && gold >= nuke * f64::from(me.skill.reserve) {
+        let radius = world.strike_quote(me.id, StrikeKind::Nuke, None).radius;
+        let best = aims(ctx, me, target, StrikeKind::Nuke)
+            .into_iter()
+            .filter(|a| a.worth >= 12.0)
+            .find(|a| clear(ctx, me, StrikeKind::Nuke, a.cell, radius));
+        if let Some(aim) = best
+            && ctx.order(
+                me.id,
+                Command::Strike {
+                    kind: StrikeKind::Nuke,
+                    cell: aim.cell,
+                },
+            )
         {
-            me.next_strike = world.tick() + STRIKE_PAUSE;
-            me.say(Stance::Attacking, Some(target), || {
-                format!("Bombarding {name}: its works are within range")
-            });
+            announce(me);
             return;
         }
+    }
+    // Now and then it holds its fire to afford one.
+    if grouped && me.salvos % SAVING == SAVING - 1 && gold >= nuke * 0.6 && gold < nuke * 1.5 {
+        return;
+    }
+
+    let kind = StrikeKind::Missile;
+    let price = world.strike_price(me.id, kind);
+    // Keep some back for the rest of the realm.
+    let spare = price * f64::from(me.skill.reserve - 1.0);
+    let mut silos = loaded(world, me.id, kind);
+    if silos.is_empty() || gold < price + spare {
+        return;
+    }
+    let radius = world.strike_quote(me.id, kind, None).radius;
+    let width = world.map().width;
+    let mut hit: Vec<u32> = world
+        .strikes()
+        .iter()
+        .filter(|s| s.owner == me.id)
+        .map(|s| s.cell)
+        .collect();
+    let mut fired = 0;
+    for aim in aims(ctx, me, target, kind) {
+        if fired >= me.skill.salvo || aim.worth < 4.0 || gold < price + spare || silos.is_empty() {
+            break;
+        }
+        if hit
+            .iter()
+            .any(|&c| ctx.geo.distance(c, aim.cell) <= radius as f32)
+            || !clear(ctx, me, kind, aim.cell, radius)
+        {
+            continue;
+        }
+        // One is enough on open ground; a tower is beaten by sending more.
+        let wanted = 1 + (aim.stopped * 3.0) as u32;
+        for _ in 0..wanted {
+            if fired >= me.skill.salvo || gold < price + spare {
+                break;
+            }
+            // The launcher takes the loaded silo nearest the mark.
+            let (x, y) = ((aim.cell % width) as f32, (aim.cell / width) as f32);
+            let far = |silo: u32| ((silo % width) as f32 - x).hypot((silo / width) as f32 - y);
+            let Some(at) = (0..silos.len())
+                .filter(|&i| far(silos[i].0) <= silos[i].1)
+                .min_by(|&a, &b| far(silos[a].0).total_cmp(&far(silos[b].0)))
+            else {
+                break;
+            };
+            if !ctx.order(
+                me.id,
+                Command::Strike {
+                    kind,
+                    cell: aim.cell,
+                },
+            ) {
+                break;
+            }
+            silos.swap_remove(at);
+            gold -= price;
+            fired += 1;
+        }
+        hit.push(aim.cell);
+    }
+    if fired > 0 {
+        announce(me);
     }
 }
 
@@ -304,13 +453,8 @@ pub(super) fn break_outpost(ctx: &mut Ctx, me: &mut Mind, foe: NationId) -> bool
     };
     let radius = world.strike_quote(me.id, StrikeKind::Missile, None).radius;
     if me.skill.strikes
-        && world.stop_chance(me.id, StrikeKind::Missile, post) < 0.8
         && check(world, me.id, &missile).is_ok()
         && !backfires(ctx, me.id, post, radius)
-        && world
-            .strike_quote(me.id, StrikeKind::Missile, Some(post))
-            .betrays
-            .is_none()
         && ctx.order(me.id, missile)
     {
         return true;

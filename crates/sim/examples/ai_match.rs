@@ -123,6 +123,14 @@ struct Deeds {
 
 #[derive(Default)]
 struct Report {
+    /// Nations down to half their peak land by minute 15, and those of them
+    /// back to 80% of it later.
+    halved: u32,
+    came_back: u32,
+    /// Missiles bound for the human's seat and the minutes it lived, then the
+    /// same summed over everyone else.
+    at_human: (u32, f64),
+    at_others: (u32, f64),
     title: String,
     seconds: u64,
     decided: bool,
@@ -348,6 +356,17 @@ fn total(reports: &[Report]) {
     }
     let other: Vec<String> = other.iter().map(|(k, v)| format!("{k} {v:.1}")).collect();
     println!("per match: {}", other.join(", "));
+    println!(
+        "comebacks: {} of {} nations halved by minute 15 got back to 80% of their peak ({:.1}%)",
+        reports.iter().map(|r| r.came_back).sum::<u32>(),
+        reports.iter().map(|r| r.halved).sum::<u32>(),
+        100.0 * sum(|r| f64::from(r.came_back)) / sum(|r| f64::from(r.halved)).max(1.0),
+    );
+    println!(
+        "missiles received per minute alive: seat 1 {:.3}, any other nation {:.3}",
+        sum(|r| f64::from(r.at_human.0)) / sum(|r| r.at_human.1).max(1.0),
+        sum(|r| f64::from(r.at_others.0)) / sum(|r| r.at_others.1).max(1.0),
+    );
     println!(
         "commands {:.0} per match, refused {}",
         sum(|r| r.commands.into()) / n,
@@ -578,6 +597,9 @@ fn run(o: &Options, seed: u64) -> Report {
     let mut crowd = vec![0u64; count];
     let mut peak = vec![0.0f32; count];
     let mut strong = vec![0u64; count];
+    let mut land_peak = vec![0u32; count];
+    // The peak a nation fell from, and whether it has climbed back.
+    let mut fallen_from: Vec<Option<(u32, bool)>> = vec![None; count];
     let mut courted = vec![0u64; count + 1];
     let under_fire = |world: &World, id: NationId| {
         world
@@ -765,7 +787,17 @@ fn run(o: &Options, seed: u64) -> Report {
                 Event::AllianceFormed { .. } => r.alliances += 1,
                 Event::AllianceBroken { .. } => r.betrayals += 1,
                 Event::BoatLaunched { .. } => r.boats += 1,
-                Event::StrikeLaunched { kind, .. } => {
+                Event::StrikeLaunched { kind, against, .. } => {
+                    if format!("{kind:?}") == "Missile"
+                        && let Some(victim) = against
+                    {
+                        // Seat 1 is the one a person would sit in.
+                        if victim == 1 {
+                            r.at_human.0 += 1;
+                        } else {
+                            r.at_others.0 += 1;
+                        }
+                    }
                     let name: &'static str = match format!("{kind:?}").as_str() {
                         "Missile" => "missiles",
                         "Nuke" => "nukes",
@@ -847,6 +879,28 @@ fn run(o: &Options, seed: u64) -> Report {
             }
             before.clear();
             before.extend_from_slice(owner);
+        }
+        if tick % SECOND == 0 {
+            for n in world.nations().iter().filter(|n| n.alive) {
+                let i = usize::from(n.id) - 1;
+                if n.id == 1 {
+                    r.at_human.1 += 1.0 / 60.0;
+                } else {
+                    r.at_others.1 += 1.0 / 60.0;
+                }
+                land_peak[i] = land_peak[i].max(n.land);
+                match &mut fallen_from[i] {
+                    None if second <= 900 && n.land * 2 <= land_peak[i] => {
+                        fallen_from[i] = Some((land_peak[i], false));
+                        r.halved += 1;
+                    }
+                    Some((peak, back @ false)) if n.land * 5 >= *peak * 4 => {
+                        *back = true;
+                        r.came_back += 1;
+                    }
+                    _ => {}
+                }
+            }
         }
         if tick % (2 * SECOND) == 0 {
             for n in world.nations().iter().filter(|n| n.alive) {

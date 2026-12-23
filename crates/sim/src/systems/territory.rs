@@ -248,7 +248,9 @@ pub(crate) fn set_cell(world: &mut World, i: usize, owner: NationId, waste: Wast
             nation.last_taker = owner;
         }
         if owner != 0 {
-            world.nations[usize::from(owner) - 1].land += 1;
+            let gainer = &mut world.nations[usize::from(owner) - 1];
+            gainer.land += 1;
+            gainer.peak_land = gainer.peak_land.max(gainer.land);
         }
     }
     world.grid.ghost[i] = match waste {

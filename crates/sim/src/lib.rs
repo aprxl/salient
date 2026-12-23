@@ -20,7 +20,7 @@ pub use state::{
     Target, Waste, World,
 };
 pub use systems::boats::Boat;
-pub use systems::buildings::{Building, BuildingId, BuildingKind};
+pub use systems::buildings::{Building, BuildingId, BuildingKind, PriceCut};
 pub use systems::diplomacy::Relation;
 pub use systems::queries::{
     ClusterPreview, CollapseLimit, FrontReport, Gain, Modifier, PopulationBreakdown, UnitOffer,

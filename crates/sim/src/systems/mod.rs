@@ -40,6 +40,7 @@ impl World {
                 gold: config.start_gold,
                 commitment: balance::DEFAULT_COMMITMENT,
                 land: 0,
+                peak_land: 0,
                 baseline: None,
                 centre: [map.spawns[i][0] as f32, map.spawns[i][1] as f32],
                 bonuses: Bonuses::default(),
@@ -108,6 +109,10 @@ impl World {
     pub fn begin(&mut self) {
         if self.phase == Phase::Spawning {
             self.phase = Phase::Running;
+            // Starting ground given up for another does not count as lost.
+            for n in &mut self.nations {
+                n.peak_land = n.land;
+            }
             self.events.push(Event::MatchStarted);
         }
     }

@@ -141,6 +141,22 @@ fn reload_seconds(kind: StrikeKind) -> u64 {
     }
 }
 
+/// The nation's working silo `silo` sends another `kind` after this many
+/// seconds: sooner with others standing close. A MIRV is not hurried.
+fn reload_beside(world: &World, silo: &Building, kind: StrikeKind) -> f32 {
+    let base = reload_seconds(kind) as f32;
+    if kind == StrikeKind::Mirv {
+        return base;
+    }
+    let near = CLUSTER_RADIUS * CLUSTER_RADIUS;
+    let others = world
+        .silos(silo.owner, StrikeKind::Missile)
+        .filter(|o| o.id != silo.id && world.distance2(o.cell, silo.cell) <= near)
+        .take(SILO_GROUP_MOST)
+        .count();
+    base / (1.0 + SILO_GROUP_BONUS * others as f32)
+}
+
 fn silo_range(silo: &Building) -> f32 {
     SILO_RANGE + SILO_RANGE_PER_LEVEL * silo.level.saturating_sub(1) as f32
 }
@@ -149,6 +165,15 @@ impl World {
     /// Everything in the air.
     pub fn strikes(&self) -> &[Strike] {
         &self.strikes
+    }
+
+    /// Seconds silo `id` would reload for after firing `kind` now; `None` if
+    /// it is no silo that can.
+    pub fn silo_reload(&self, id: BuildingId, kind: StrikeKind) -> Option<f32> {
+        let silo = self.building(id)?;
+        self.silos(silo.owner, kind)
+            .any(|s| s.id == id)
+            .then(|| reload_beside(self, silo, kind))
     }
 
     pub fn strike_price(&self, nation: NationId, kind: StrikeKind) -> f64 {
@@ -326,6 +351,17 @@ impl World {
             betrays: None,
             stop_chance: 0.0,
         };
+        // Of the silo that would fire, or else of the best there is.
+        let cell_on_map = cell.filter(|&c| (c as usize) < self.map.terrain.len());
+        if let Some(silo) = cell_on_map.and_then(|c| self.launcher(nation, kind, c)) {
+            quote.reload = reload_beside(self, silo, kind);
+        } else if let Some(best) = self
+            .silos(nation, kind)
+            .map(|s| reload_beside(self, s, kind))
+            .min_by(f32::total_cmp)
+        {
+            quote.reload = best;
+        }
         let mut soonest = u64::MAX;
         for silo in self.silos(nation, kind) {
             quote.silos += 1;
@@ -398,7 +434,8 @@ pub(crate) fn launch(world: &mut World, nation: NationId, kind: StrikeKind, cell
         super::diplomacy::betray(world, nation, ally);
     }
     world.nations[usize::from(nation) - 1].gold -= price;
-    let until = world.tick + reload_seconds(kind) * u64::from(TICKS_PER_SECOND);
+    let reload = reload_beside(world, &silo, kind) * TICKS_PER_SECOND as f32;
+    let until = world.tick + reload.round() as u64;
     for b in &mut world.buildings {
         // A MIRV spends the whole cluster.
         let spent = b.id == silo.id

@@ -3,6 +3,7 @@
 
 pub mod adapter;
 pub mod clock;
+pub mod danger;
 pub mod feed;
 pub mod ground;
 pub mod replay;
@@ -253,6 +254,8 @@ pub struct Session {
     pub blasts: Vec<Blast>,
     pub carriers: Vec<Carrier>,
     pub intercepts: Vec<Intercept>,
+    /// Invasions and strikes on us, as of the last tick.
+    pub danger: danger::Danger,
     pub feed: Feed,
     pub recorder: Option<Recorder>,
     /// Land share of every nation, one row per sample.
@@ -322,6 +325,7 @@ impl Session {
             blasts: Vec::new(),
             carriers: Vec::new(),
             intercepts: Vec::new(),
+            danger: Default::default(),
             world,
             clock: Clock::default(),
             difficulty,
@@ -534,6 +538,7 @@ impl Session {
         }
         self.absorb();
         self.follow_fronts(&field);
+        self.danger.update(&self.world);
         let signature = ground::signature(&self.world);
         if signature != self.painted.0 {
             self.painted = (signature, ground::clusters(&self.world));

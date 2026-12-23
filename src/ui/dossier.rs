@@ -936,6 +936,15 @@ fn building(session: &Session, w: &mut Writer, id: u32) -> bool {
                 format!("reloading {}", super::widgets::clock(left))
             },
         );
+        for (kind, label) in [
+            (StrikeKind::Missile, "Missile reload"),
+            (StrikeKind::Nuke, "Nuke reload"),
+        ] {
+            if let Some(seconds) = world.silo_reload(b.id, kind) {
+                w.field(label, format!("{seconds:.0}s"));
+            }
+        }
+        w.note("Silos close together reload faster.", [74, 56, 38]);
     }
     if let Some(ready) = b.ready_at {
         let left = ready.saturating_sub(world.tick());

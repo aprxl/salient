@@ -10,8 +10,11 @@ use super::{
     kit::materials::{BLUE, GREEN, INK, PAPER, RED},
     widgets::brief,
 };
-use crate::game::{PLAYER, Session, adapter::Selection};
-use salient_sim::{NationId, Phase, Target, balance::HOMELAND_RADIUS};
+use crate::game::{
+    PLAYER, Session,
+    adapter::{Selection, cell_position},
+};
+use salient_sim::{NationId, Phase, StrikeKind, Target, balance::HOMELAND_RADIUS};
 
 /// A name placed on the screen.
 pub struct Tag {
@@ -176,6 +179,36 @@ pub fn draw(view: &View, session: &Session, c: &mut Canvas) {
         furniture
     };
     let kept = place(&tags, &avoid);
+    // A name steps down off a place about to be hit, and stays down while it
+    // burns.
+    if replayed.is_none() {
+        let coming = session
+            .danger
+            .incoming
+            .iter()
+            .filter(|s| s.kind != StrikeKind::Mirv)
+            .map(|s| s.target);
+        let landed = session
+            .blasts
+            .iter()
+            .filter(|b| b.kind != StrikeKind::Mirv)
+            .map(|b| cell_position(world, b.cell));
+        for hit in coming.chain(landed) {
+            let [x, z] = [
+                hit[0] - map.width as f32 * 0.5,
+                hit[1] - map.height as f32 * 0.5,
+            ];
+            let Some(p) = camera.project([x, heights.at_world(x, z), z]) else {
+                continue;
+            };
+            let p = [p[0] / c.scale, p[1] / c.scale];
+            for &i in &kept {
+                if tags[i].rect.inset(-18.).contains(p) {
+                    tags[i].rect.y = p[1] + 24.;
+                }
+            }
+        }
+    }
     // With a unit picked out a click on their ground is an order, so their
     // name plate is the way to their file.
     if matches!(view.state.selection, Selection::Unit(_)) && view.state.aim.is_none() {

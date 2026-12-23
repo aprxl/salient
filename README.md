@@ -50,6 +50,20 @@ army's cap.
   where it would complete or extend a cluster, bare where it cannot be built or
   would count for nothing. Cords run from the pointer to what it would join, and
   the particulars are docked above the tray.
+- **Invasions.** A striped board stands wherever we are being invaded, with the
+  invader's name and an arrow in their colour pointing the way they push, over a
+  hazard line along the attacked border. The board takes whatever part of that
+  border is in view; only when none is does a sign at the screen's edge point to
+  it. Click a board, or UNDER ATTACK (again for the next front), to go there.
+- **Incoming.** Every strike bound for our land shows its true blast, a ring
+  closing as the time runs out, the missile and its course, our works in the
+  way, and a card with sender, countdown and flak chance. Whatever is off
+  screen has a sign at that edge; the pocket map flashes both.
+- **Missiles** cost 2,200 and a lone silo reloads one in 45 s; silos close
+  together reload faster, to 22 s for five.
+- **Prices** rise in a straight line with each level of a kind, and fall (to half
+  at most) for a nation that has lost ground or is smaller than most; a stamp
+  over the tray says which.
 - **Flak Towers.** Shoot down missiles (75%, 90%, 100% by level) and nukes
   (never, 25%, 75%) falling near them; nothing stops a MIRV. Towers do not add
   up: the best in reach rolls once. Holding one, or picking one out, shows the
@@ -116,7 +130,9 @@ without a window:
 
 `--screen` is `start`, `loading`, `ground`, `match`, `report` or `replay`.
 `--show` stages things (`attacked`, `spent`, `offer`, `inbound`, `rich`,
-`incoming`, `army`, `battle`, `skirmish`, `refused`, `warask`, `pressed`, `build`, `aim`, `menu`, `mirv`, `betray`, `defeat`, `finish`, `flak`, `tower`),
+`incoming`, `army`, `battle`, `skirmish`, `refused`, `warask`, `pressed`, `build`, `aim`, `menu`, `mirv`, `betray`, `defeat`, `finish`, `flak`, `tower`,
+`invade`, `invade3`, `landing`, `salvo`, `split`,
+`silos`, `silosite`, `onset`, `splitting`; `--frames` and `--step` film it),
 `--pointer` places the mouse and `--dpi` sets the display scale.
 
 To judge motion, lay moments of the renderer's demo out on one sheet:

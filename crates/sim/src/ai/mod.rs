@@ -116,6 +116,10 @@ struct Mind {
     answer_at: [u64; MAX_NATIONS + 1],
     /// Tick before which it holds its fire.
     next_strike: u64,
+    /// Volleys sent so far.
+    salvos: u64,
+    /// Strikes that have been aimed at it.
+    hits: u32,
     /// Whether anything has been fired at it, and whether a nuke has.
     struck: bool,
     nuked: bool,
@@ -187,6 +191,8 @@ impl Director {
                     next_offer: 0,
                     answer_at: [0; MAX_NATIONS + 1],
                     next_strike: 0,
+                    salvos: 0,
+                    hits: 0,
                     struck: false,
                     nuked: false,
                     parted: [0; MAX_NATIONS + 1],
@@ -346,6 +352,7 @@ impl Director {
                 } => {
                     if let Some(m) = self.mind_mut(victim) {
                         m.struck = true;
+                        m.hits += 1;
                         m.nuked |= kind == StrikeKind::Nuke;
                     }
                 }

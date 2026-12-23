@@ -3,6 +3,7 @@
 //! [`canvas::Canvas`]. Coordinates are interface units.
 
 pub mod canvas;
+mod danger;
 mod dossier;
 mod end;
 mod field;
@@ -132,6 +133,8 @@ pub struct State {
     pub replay: Option<Replaying>,
     /// Seconds since the program started.
     pub time: f32,
+    /// Which danger the UNDER ATTACK plate goes to next.
+    pub danger_next: usize,
 }
 
 impl Default for State {
@@ -149,6 +152,7 @@ impl Default for State {
             toast: None,
             replay: None,
             time: 0.,
+            danger_next: 0,
         }
     }
 }
@@ -176,6 +180,12 @@ pub enum Action {
     Select(Selection),
     /// Select a nation and look at it.
     Goto(NationId),
+    /// Look at a place on the map.
+    GotoCell(u32),
+    /// Look at the next place we are in danger.
+    NextDanger,
+    /// Something that only explains itself when pointed at.
+    Explain,
     ClosePanel,
     /// Pick out a tank or warship of ours and look at it.
     GotoUnit(u32),

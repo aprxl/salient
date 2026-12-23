@@ -27,7 +27,7 @@ View options:
   --scale F                world render scale, 0.25 to 1
   --adapter A              integrated, discrete or part of a name
   --no-ui                  leave out the interface overlay
-  --frames N               a contact sheet of N moments of the demo
+  --frames N               a contact sheet of N moments, --step seconds apart
   --step SECONDS           time between them (0.15)
   --zoom-to Z              move the zoom to Z over the sheet
 
@@ -35,8 +35,8 @@ Screen options (--time is then seconds of match played, up to 3600):
   --screen NAME            start, loading, ground, match, report or replay
   --show A,B,...           rich, attacked, spent, offer, build, menu, mirv,
                            betray, defeat, finish, aim, inbound, incoming, army,
-                           battle, skirmish, refused, warask, pressed, flak, tower
-  --select WHAT            own, nation, building, ground, boat, unit, ship, firing, flak or cluster
+                           battle, skirmish, refused, warask, pressed, flak, tower, invade, invade3, landing, salvo, split, silos, silosite, onset, splitting
+  --select WHAT            own, nation, building, ground, boat, unit, ship, firing, flak, silo or cluster
   --pointer x,y            the mouse, in interface units
   --dpi F                  display scale factor (1)";
 

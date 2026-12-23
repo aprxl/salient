@@ -109,6 +109,14 @@ pub(super) struct Skill {
     pub punishes: bool,
     /// Uses tanks, warships and strikes.
     pub strikes: bool,
+    /// Missiles sent at once, at most.
+    pub salvo: u32,
+    /// Seconds between volleys, beyond what the silos need.
+    pub strike_pause: u32,
+    /// Times the price of a strike it wants in hand before firing.
+    pub reserve: f32,
+    /// Silos it cares to build.
+    pub silos: u16,
 }
 
 impl Skill {
@@ -138,6 +146,10 @@ impl Skill {
                 betrays: false,
                 punishes: false,
                 strikes: false,
+                salvo: 1,
+                strike_pause: 100,
+                reserve: 2.5,
+                silos: 1,
             },
             Difficulty::Normal => Self {
                 interval: 24,
@@ -154,6 +166,10 @@ impl Skill {
                 betrays: true,
                 punishes: true,
                 strikes: true,
+                salvo: 2,
+                strike_pause: 12,
+                reserve: 1.2,
+                silos: 3,
             },
             Difficulty::Hard => Self {
                 interval: 8,
@@ -170,6 +186,10 @@ impl Skill {
                 betrays: true,
                 punishes: true,
                 strikes: true,
+                salvo: 5,
+                strike_pause: 0,
+                reserve: 1.0,
+                silos: 5,
             },
         }
     }

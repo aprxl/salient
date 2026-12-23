@@ -4,8 +4,8 @@
 use super::{
     Action, Aim, View,
     canvas::{Align, Canvas, Rect, rgba, wrap},
-    dossier, field,
-    fonts::Face,
+    danger, dossier, field,
+    fonts::{self, Face},
     icons,
     kit::materials::{BLUE, BRASS, Edge, GREEN, INK, PAPER, RED, Sheet},
     labels, minimap, notes,
@@ -16,8 +16,11 @@ use crate::{
     render::nation_colors,
 };
 use salient_sim::{
-    BuildingKind, Command, Gain, NationId, Phase, Refusal, StrikeKind, World,
-    balance::FLAK_MISSILE, balance::TICKS_PER_SECOND, check,
+    BuildingKind, Command, Gain, NationId, Phase, PriceCut, Refusal, StrikeKind, World,
+    balance::FLAK_MISSILE,
+    balance::TICKS_PER_SECOND,
+    balance::{CLUSTER_RADIUS, MISSILE_RELOAD, SILO_GROUP_BONUS, SILO_GROUP_MOST},
+    check,
 };
 
 /// Where the fixed furniture lies on a screen of a given size.
@@ -88,6 +91,7 @@ pub fn draw(view: &View, session: &Session, c: &mut Canvas) {
     minimap::frame(view, layout.chart, c);
     tape(session, &layout, c);
     tray(view, session, &layout, c);
+    discount(view, session, &layout, c);
     dossier::draw(view, session, layout.dossier, c);
     mode_hint(view, session, &layout, c);
     preview(view, session, c);
@@ -95,6 +99,8 @@ pub fn draw(view: &View, session: &Session, c: &mut Canvas) {
         strike_preview(view, session, kind, c);
     }
     field::draw(view, session, c);
+    // Last, so that it can steer clear of every panel laid.
+    danger::draw(view, session, c);
 }
 
 /// Where a click would actually put a building: the cell itself, or the
@@ -210,6 +216,9 @@ fn site_under(view: &View, session: &Session, c: &Canvas, kind: BuildingKind) ->
             if let Some(gain) = gain_words(world.build_gain(PLAYER, kind, at)) {
                 full = format!("{full}. {gain}");
             }
+            if kind == BuildingKind::Silo {
+                full = format!("{full}. {}", silo_words(world, at));
+            }
             let lacking = short_of(at);
             if lacking > 0. {
                 full = format!("{full}. We lack {} gold", grouped(lacking.ceil()));
@@ -222,6 +231,63 @@ fn site_under(view: &View, session: &Session, c: &Canvas, kind: BuildingKind) ->
             full: e.to_string(),
         },
     })
+}
+
+/// How fast a silo put at `cell` would reload, given those in reach.
+fn silo_words(world: &World, cell: u32) -> String {
+    let at = adapter::cell_position(world, cell);
+    let near = world
+        .buildings()
+        .iter()
+        .filter(|b| b.owner == PLAYER && b.kind == BuildingKind::Silo && b.level > 0)
+        .map(|b| adapter::cell_position(world, b.cell))
+        .filter(|p| (p[0] - at[0]).hypot(p[1] - at[1]) <= CLUSTER_RADIUS as f32)
+        .count()
+        .min(SILO_GROUP_MOST);
+    let seconds = MISSILE_RELOAD as f32 / (1. + SILO_GROUP_BONUS * near as f32);
+    match near {
+        0 => format!("Reloads a missile in {seconds:.0}s; silos close by speed each other up"),
+        1 => format!("Beside 1 silo it reloads a missile in {seconds:.0}s, and speeds that one up"),
+        n => format!("Beside {n} silos it reloads a missile in {seconds:.0}s, and speeds them up"),
+    }
+}
+
+/// The discount stamped over the tray while our prices are cut.
+fn discount(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
+    let world = &session.world;
+    let Some(why) = world.price_scale_reason(PLAYER) else {
+        return;
+    };
+    // The banner over the tray has the room while something is in hand.
+    if view.state.aim.is_some() || matches!(view.state.selection, Selection::Unit(_)) {
+        return;
+    }
+    let off = (1. - world.price_scale(PLAYER)) * 100.;
+    let (word, reason) = match why {
+        PriceCut::LostLand => (
+            "REBUILDING",
+            "We hold less ground than we once did, so building and upgrading cost less.",
+        ),
+        PriceCut::SmallNation => (
+            "SMALL NATION",
+            "We are smaller than most nations, so building and upgrading cost less.",
+        ),
+    };
+    let text = format!("{word} -{off:.0}%");
+    let wide = fonts::width(&text, Face::Stencil, 15.) + 22.;
+    let tray = layout.tray;
+    let r = Rect::new(tray.x + tray.w - wide - 8., tray.y - 19., wide, 23.);
+    c.fill(Rect::new(r.x + 2., r.y + 3., r.w, r.h), [10, 6, 2, 120]);
+    c.fill(r, rgba(PAPER, 255));
+    c.frame(r.inset(2.), 2., rgba(GREEN, 255));
+    c.stencil(
+        &text,
+        [r.x + r.w * 0.5, r.y + 3.],
+        15.,
+        rgba(GREEN, 255),
+        Align::Centre,
+    );
+    c.place(r, Action::Explain, Some(reason.to_string()), None);
 }
 
 /// The piece in hand, following the pointer and saying whether it may go there.
@@ -834,54 +900,76 @@ fn alarms(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
     let mut y = 12.;
 
     if !invaders.is_empty() {
-        // Hazard paint round the whole screen.
+        // Hazard paint round the whole screen. Where the fighting is, the map
+        // says; this plate says who, and takes us there.
         let [sw, sh] = c.size;
         let alpha = if flash { 255 } else { 150 };
         for edge in [
-            Rect::new(0., 0., sw, 7.),
-            Rect::new(0., sh - 7., sw, 7.),
-            Rect::new(0., 7., 7., sh - 14.),
-            Rect::new(sw - 7., 7., 7., sh - 14.),
+            Rect::new(0., 0., sw, 5.),
+            Rect::new(0., sh - 5., sw, 5.),
+            Rect::new(0., 5., 5., sh - 10.),
+            Rect::new(sw - 5., 5., 5., sh - 10.),
         ] {
             c.hazard(edge, alpha);
         }
-        let r = Rect::new(x, y + 2., w, 66.);
+        let r = Rect::new(x, y, w, 54.);
         c.brass(r, true, 61);
-        let enamel = r.inset(6.);
+        let enamel = r.inset(5.);
         c.fill(
             enamel,
             rgba(if flash { [196, 38, 26] } else { [138, 24, 18] }, 255),
         );
-        c.frame(enamel.inset(2.), 1.5, rgba(PAPER, 230));
+        c.frame(enamel.inset(1.5), 1., rgba(PAPER, 230));
         c.stencil(
             "UNDER ATTACK",
-            [r.x + r.w * 0.5, r.y + 8.],
-            28.,
+            [r.x + r.w * 0.5, r.y + 6.],
+            22.,
             rgba(PAPER, 255),
             Align::Centre,
         );
-        let mut by = invaders
-            .iter()
-            .map(|&n| name(n))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let columns = ((w - 30.) / 7.8) as usize;
-        if by.chars().count() > columns {
-            by = format!("{} NATIONS", invaders.len());
+        // Each invader with its colour, as many as fit on one line.
+        let mut shown = Vec::new();
+        let mut used = 0.;
+        for &n in &invaders {
+            let text = name(n);
+            let wide = fonts::width(&text, Face::Figures, 12.) + 28.;
+            if used + wide > enamel.w - 50. && !shown.is_empty() {
+                break;
+            }
+            used += wide;
+            shown.push((n, text, wide));
         }
-        c.text(
-            format!("by {by}"),
-            [r.x + r.w * 0.5, r.y + 43.],
-            Face::Figures,
-            13.,
-            rgba(PAPER, 255),
-            Align::Centre,
-        );
-        c.hit(r, Action::Goto(invaders[0]));
-        y += 76.;
+        let more = invaders.len() - shown.len();
+        if more > 0 {
+            used += 40.;
+        }
+        let mut at = r.x + (r.w - used) * 0.5;
+        for (n, text, wide) in shown {
+            swatch(c, [at + 4., r.y + 34.], 11., n);
+            c.frame(
+                Rect::new(at + 3., r.y + 33., 13., 13.),
+                1.5,
+                rgba(PAPER, 255),
+            );
+            c.figure(text, [at + 20., r.y + 33.], 12., PAPER, Align::Left);
+            at += wide;
+        }
+        if more > 0 {
+            c.figure(
+                format!("+{more}"),
+                [at + 8., r.y + 33.],
+                12.,
+                PAPER,
+                Align::Left,
+            );
+        }
+        c.hit(r, Action::NextDanger);
+        y += 60.;
     }
     if spent {
-        let r = Rect::new(x, y, w, 48.);
+        // With missiles to announce as well, the heading has to do.
+        let brief = !session.danger.incoming.is_empty();
+        let r = Rect::new(x, y, w, if brief { 28. } else { 48. });
         c.paper(r, Sheet::Telegram, Edge::Torn, 62);
         if flash {
             c.fill(r.inset(3.), [176, 30, 20, 60]);
@@ -893,101 +981,100 @@ fn alarms(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
             rgba(RED, 255),
             Align::Centre,
         );
-        c.text(
-            "Push the lever up, or our land goes undefended",
-            [r.x + r.w * 0.5, r.y + 24.],
-            Face::Figures,
-            11.,
-            rgba(INK, 255),
-            Align::Centre,
-        );
-        y += 48.;
-    }
-    // One warning for each attacker and weapon, however many warheads.
-    let mut inbound: Vec<(NationId, StrikeKind, bool, NationId, u64, u32)> = Vec::new();
-    for strike in world.strikes() {
-        let ours = strike.victim == Some(PLAYER);
-        let mirv = strike.kind == StrikeKind::Mirv;
-        if strike.owner == PLAYER || !(ours || mirv) {
-            continue;
-        }
-        let victim = strike.victim.unwrap_or(PLAYER);
-        match inbound
-            .iter_mut()
-            .find(|i| (i.0, i.1, i.3) == (strike.owner, strike.kind, victim))
-        {
-            Some(i) => {
-                i.4 = i.4.min(strike.arrives);
-                i.5 += 1;
-            }
-            None => inbound.push((strike.owner, strike.kind, ours, victim, strike.arrives, 1)),
-        }
-    }
-    inbound.sort_by_key(|i| (!i.2, i.4));
-    for (by, kind, ours, victim, arrives, count) in inbound.into_iter().take(3) {
-        let eta = arrives
-            .saturating_sub(world.tick())
-            .div_ceil(u64::from(TICKS_PER_SECOND));
-        let what = match kind {
-            StrikeKind::Missile => "MISSILE",
-            StrikeKind::Nuke => "NUKE",
-            StrikeKind::Mirv => "MIRV",
-        };
-        let many = if count > 1 {
-            format!("{count} WARHEADS")
-        } else {
-            what.to_string()
-        };
-        if ours {
-            let r = Rect::new(x, y, w, 66.);
-            c.hazard(r, 255);
-            let face = r.inset(8.);
-            c.fill(
-                face,
-                rgba(if flash { [30, 18, 12] } else { [138, 24, 18] }, 255),
-            );
-            c.frame(face.inset(2.), 1., rgba(PAPER, 210));
-            c.stencil(
-                &format!("{many} INBOUND"),
-                [face.x + 12., face.y + 5.],
-                21.,
-                rgba(PAPER, 255),
-                Align::Left,
-            );
-            c.figure(
-                format!("from {}", name(by)),
-                [face.x + 12., face.y + 33.],
+        if !brief {
+            c.text(
+                "Push the lever up, or our land goes undefended",
+                [r.x + r.w * 0.5, r.y + 24.],
+                Face::Figures,
                 11.,
-                PAPER,
-                Align::Left,
-            );
-            c.figure(
-                format!("{eta}s"),
-                [face.x + face.w - 10., face.y + 6.],
-                34.,
-                [255, 214, 120],
-                Align::Right,
-            );
-            y += 70.;
-        } else {
-            let r = Rect::new(x, y, w, 30.);
-            c.fill(r, rgba([34, 22, 16], 245));
-            c.frame(r.inset(2.), 1., rgba(PAPER, 200));
-            c.stencil(
-                &format!(
-                    "{} FIRES {what} AT {} \u{2022} {eta}S",
-                    name(by),
-                    name(victim)
-                ),
-                [r.x + r.w * 0.5, r.y + 5.],
-                13.,
-                rgba(PAPER, 255),
+                rgba(INK, 255),
                 Align::Centre,
             );
-            y += 34.;
         }
+        y += r.h;
+    }
+    // One plate for all that is coming at us: the map shows each.
+    let incoming = &session.danger.incoming;
+    if let Some(first) = incoming.first() {
+        let eta = first
+            .arrives
+            .saturating_sub(world.tick())
+            .div_ceil(u64::from(TICKS_PER_SECOND));
+        let count = |k: StrikeKind| incoming.iter().filter(|i| i.kind == k).count();
+        let mut what = Vec::new();
+        for (kind, one, many) in [
+            (StrikeKind::Mirv, "MIRV", "WARHEADS"),
+            (StrikeKind::Nuke, "NUKE", "NUKES"),
+            (StrikeKind::Missile, "MISSILE", "MISSILES"),
+        ] {
+            match count(kind) {
+                0 => {}
+                1 => what.push(one.to_string()),
+                n => what.push(format!("{n} {many}")),
+            }
+        }
+        let mut by: Vec<NationId> = incoming.iter().map(|i| i.by).collect();
+        by.sort_unstable();
+        by.dedup();
+        let r = Rect::new(x, y, w, 46.);
+        c.hazard(r, 255);
+        let face = r.inset(5.);
+        c.fill(
+            face,
+            rgba(if flash { [30, 18, 12] } else { [138, 24, 18] }, 255),
+        );
+        c.stencil(
+            &format!("INCOMING: {}", what.join(", ")),
+            [face.x + 9., face.y + 1.],
+            17.,
+            rgba(PAPER, 255),
+            Align::Left,
+        );
+        let mut at = face.x + 9.;
+        for &n in by.iter().take(3) {
+            swatch(c, [at, face.y + 23.], 9., n);
+            let text = name(n);
+            let wide = fonts::width(&text, Face::Figures, 10.);
+            c.figure(text, [at + 13., face.y + 22.], 10., PAPER, Align::Left);
+            at += wide + 26.;
+        }
+        c.figure(
+            format!("{eta}s"),
+            [face.x + face.w - 8., face.y + 3.],
+            26.,
+            [255, 214, 120],
+            Align::Right,
+        );
+        c.hit(r, Action::GotoCell(cell_of(world, first.target)));
+        y += 50.;
+    }
+    // Another's MIRV is news for everyone.
+    let far = world.strikes().iter().find(|s| {
+        s.kind == StrikeKind::Mirv && s.radius == 0 && s.owner != PLAYER && s.victim != Some(PLAYER)
+    });
+    if let Some(strike) = far {
+        let r = Rect::new(x, y, w, 26.);
+        c.fill(r, rgba([34, 22, 16], 245));
+        c.frame(r.inset(2.), 1., rgba(PAPER, 200));
+        c.stencil(
+            &format!(
+                "{} FIRES A MIRV AT {}",
+                name(strike.owner),
+                name(strike.victim.unwrap_or(PLAYER))
+            ),
+            [r.x + r.w * 0.5, r.y + 4.],
+            12.,
+            rgba(PAPER, 255),
+            Align::Centre,
+        );
+        y += 30.;
     }
     telegrams(session, c, x, w, y);
+}
+
+fn cell_of(world: &World, at: [f32; 2]) -> u32 {
+    let map = world.map();
+    (at[1] as u32).min(map.height - 1) * map.width + (at[0] as u32).min(map.width - 1)
 }
 
 fn telegrams(session: &Session, c: &mut Canvas, x: f32, w: f32, mut y: f32) {

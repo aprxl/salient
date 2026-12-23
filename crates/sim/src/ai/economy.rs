@@ -14,6 +14,8 @@ use super::board::{KINDS, slot};
 use super::war::Threat;
 use super::{Ctx, Mind, Stance, strategic};
 
+/// Candidate sites actually tried.
+const TRIES: usize = 24;
 /// Random cells tried for a site.
 const SAMPLES: u32 = 70;
 /// Points of the threatened border remembered while choosing a site.
@@ -99,7 +101,8 @@ fn site(ctx: &Ctx, me: &mut Mind, ground: &Ground, kind: BuildingKind) -> Option
             world
                 .buildings()
                 .iter()
-                .filter(|b| b.owner == me.id && b.kind == kind && !b.clustered)
+                // Silos go on helping each other past the third.
+                .filter(|b| b.owner == me.id && b.kind == kind && (kind == K::Silo || !b.clustered))
                 .map(|b| b.cell),
         );
     }
@@ -110,12 +113,17 @@ fn site(ctx: &Ctx, me: &mut Mind, ground: &Ground, kind: BuildingKind) -> Option
             .count()
     };
 
-    let mut best: Option<(f32, u32)> = None;
-    let mut consider = |cell: u32, score: f32| {
-        if best.is_none_or(|b| score > b.0) && fits(cell) {
-            best = Some((score, cell));
-        }
+    // Whether a site fits is a dear question on a crowded map: gather the
+    // candidates first, then ask from the best down, and not for ever.
+    let first_fit = |mut found: Vec<(f32, u32)>| {
+        found.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        found
+            .into_iter()
+            .take(TRIES)
+            .map(|s| s.1)
+            .find(|&c| fits(c))
     };
+    let mut found: Vec<(f32, u32)> = Vec::new();
     let score = |cell: u32, jitter: f32| {
         precious * safety(cell) + 100.0 * gathered(cell).min(2) as f32 + jitter * 6.0
     };
@@ -124,11 +132,13 @@ fn site(ctx: &Ctx, me: &mut Mind, ground: &Ground, kind: BuildingKind) -> Option
         let border = world.border_cells(me.id);
         let step = (border.len() / 200).max(1);
         let from = me.rng.range(0, step as u32) as usize;
-        for &cell in border.iter().skip(from).step_by(step) {
-            let jitter = me.rng.next_f32();
-            consider(cell, score(cell, jitter));
-        }
-        return best.map(|b| b.1);
+        let shore = border
+            .iter()
+            .skip(from)
+            .step_by(step)
+            .map(|&cell| (score(cell, me.rng.next_f32()), cell))
+            .collect();
+        return first_fit(shore);
     }
     if kind == K::Outpost {
         let points = if ground.breach.is_empty() {
@@ -167,7 +177,7 @@ fn site(ctx: &Ctx, me: &mut Mind, ground: &Ground, kind: BuildingKind) -> Option
             }
             let cell = y as u32 * width + x as u32;
             let jitter = me.rng.next_f32();
-            consider(cell, score(cell, jitter));
+            found.push((score(cell, jitter), cell));
         }
     }
     if ground.min[0] <= ground.max[0] {
@@ -180,10 +190,10 @@ fn site(ctx: &Ctx, me: &mut Mind, ground: &Ground, kind: BuildingKind) -> Option
             }
             // Away from where a cluster could form, unless joining one.
             let jitter = me.rng.next_f32();
-            consider(cell, score(cell, jitter));
+            found.push((score(cell, jitter), cell));
         }
     }
-    best.map(|b| b.1).or_else(|| {
+    first_fit(found).or_else(|| {
         let centre = world.nation(me.id)?.centre;
         let at = centre[1] as u32 * width + centre[0] as u32;
         world.placement_near(me.id, kind, at, 14)
@@ -257,12 +267,18 @@ fn wants(ctx: &Ctx, me: &Mind, threat: Option<Threat>) -> [f32; KINDS] {
     if me.skill.strikes && minutes > 8.0 && !world.has_cluster(me.id, K::Outpost) {
         want[slot(K::Outpost)] = want[slot(K::Outpost)].max(0.45 * muster);
     }
-    if minutes > if me.skill.strikes { 9.0 } else { 22.0 } && nation.income() > 40.0 {
-        want[slot(K::Silo)] = 1.4;
+    if minutes > if me.skill.strikes { 8.0 } else { 22.0 } && nation.income() > 40.0 {
+        // A second and third beside the first reload each other; more reach
+        // further.
+        want[slot(K::Silo)] = if seen.count(K::Silo) < me.skill.silos {
+            if war { 1.8 } else { 1.4 }
+        } else {
+            0.25
+        };
     }
     let (towers, _) = flak_plan(ctx, me);
     want[slot(K::FlakTower)] = if seen.count(K::FlakTower) < towers {
-        0.9
+        if me.struck { 1.3 } else { 0.9 }
     } else {
         0.0
     };
@@ -282,19 +298,13 @@ fn flak_plan(ctx: &Ctx, me: &Mind) -> (u16, u32) {
     if !me.skill.strikes || !(me.struck || silos(1) || minutes > 15.0) {
         return (0, 1);
     }
-    let buildings: u32 = K::ALL
-        .iter()
-        .map(|&k| u32::from(ctx.board.get(me.id).count(k)))
-        .sum();
-    let towers = if buildings >= 24 && (me.struck || minutes > 20.0) {
-        2
-    } else {
-        1
-    };
-    // Nukes are answered only by a taller tower.
-    let level = if me.nuked {
+    let buildings: u16 = K::ALL.iter().map(|&k| ctx.board.get(me.id).count(k)).sum();
+    // More for more to protect, and for being shot at often.
+    let towers = (1 + buildings / 35 + u16::from(me.hits >= 4) + u16::from(me.hits >= 12)).min(6);
+    // Nukes are answered only by a taller tower, and so are volleys.
+    let level = if me.nuked || me.hits >= 10 {
         3
-    } else if silos(3) {
+    } else if me.hits >= 3 || silos(3) {
         2
     } else {
         1
@@ -331,8 +341,10 @@ fn flak_site(world: &World, me: NationId) -> Option<u32> {
             Some((b.cell, worth * b.level as f32))
         })
         .collect();
+    // A few dozen candidates find the thick of it as well as all would.
     let densest = bare
         .iter()
+        .step_by(bare.len().div_ceil(40).max(1))
         .map(|&(at, _)| {
             let covered: f32 = bare
                 .iter()
@@ -401,6 +413,9 @@ pub(super) fn think(ctx: &mut Ctx, me: &mut Mind, threat: Option<Threat>) {
         // Three of a kind for the cluster first; bases help most by number.
         let enough = if me.skill.clusters { 3 } else { 2 };
         let mut more = owned[i] < enough || kind == K::Outpost;
+        if kind == K::Silo {
+            more = owned[i] < u32::from(me.skill.silos);
+        }
         if kind == K::FlakTower {
             more = owned[i] < u32::from(flak_plan(ctx, me).0);
         }

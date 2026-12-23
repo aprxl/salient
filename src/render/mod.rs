@@ -27,6 +27,7 @@ mod types;
 mod view;
 
 pub use field::{Baked, Heightfield, bake};
+pub use fx::flight_point;
 pub use palette::nation_colors;
 pub use types::*;
 

@@ -8,6 +8,7 @@ use crate::*;
 use crate::{BuildingKind, StrikeKind, TraderKind, UnitKind};
 
 mod flak;
+mod rules16;
 mod stage2;
 mod stage3;
 mod war;

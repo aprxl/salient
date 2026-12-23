@@ -54,7 +54,7 @@ pub struct Hit {
     pub refused: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Op {
     Image {
         pixels: Pixels,
@@ -92,8 +92,14 @@ pub enum Align {
 /// does not send the paper under it to the GPU again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
+    /// Threatened ground, under the names.
+    Danger,
     /// Names on the map.
     Labels,
+    /// Missiles in the air: alone, for they move every frame.
+    Darts,
+    /// Warning boards, over the names and under the panels.
+    Signs,
     /// Paper, wood and brass.
     Base,
     /// What is written and moving on them.
@@ -106,7 +112,7 @@ pub enum Pane {
     PopInk,
 }
 
-pub const PANES: usize = 7;
+pub const PANES: usize = 10;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {

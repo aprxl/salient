@@ -110,6 +110,13 @@ pub fn frame(view: &View, frame: Rect, c: &mut Canvas) {
             }
         });
     }
+    if let Some(session) = view.session
+        && view.map.is_some()
+    {
+        c.on(Pane::ChartInk, |c| {
+            super::danger::pocket(session, picture, view.state.time, c);
+        });
+    }
     c.hit(picture, Action::Chart);
 }
 
