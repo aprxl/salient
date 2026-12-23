@@ -3,12 +3,15 @@
 //! [`canvas::Canvas`]. Coordinates are interface units.
 
 pub mod canvas;
+#[cfg(test)]
+mod clutter;
 mod danger;
 mod dossier;
 mod end;
 mod field;
 pub mod fonts;
 mod ground;
+pub mod hand;
 mod hud;
 mod icons;
 pub mod input;
@@ -38,9 +41,41 @@ pub const SIZES: [(&str, [u32; 2], usize); 3] = [
 pub const MAX_NATIONS: usize = salient_sim::MAX_NATIONS;
 
 /// How much larger than the display's own scale the interface is drawn, for a
-/// window of `logical` size.
+/// window of `logical` size. A 1080p screen at 100% is left very nearly alone.
 pub fn zoom_for(logical: [f32; 2]) -> f32 {
-    (logical[0] / 1360.).min(logical[1] / 800.).clamp(1., 1.75)
+    (logical[0] / 1800.).min(logical[1] / 1000.).clamp(1., 1.75)
+}
+
+/// The player's own say over the size of panels and lettering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Interface {
+    Small,
+    #[default]
+    Normal,
+    Large,
+}
+
+impl Interface {
+    pub const ALL: [(Interface, &str); 3] = [
+        (Interface::Small, "Small"),
+        (Interface::Normal, "Normal"),
+        (Interface::Large, "Large"),
+    ];
+
+    /// How much to enlarge the automatic size by, in a window of `logical`
+    /// size.
+    pub fn factor(self, logical: [f32; 2]) -> f32 {
+        let auto = zoom_for(logical);
+        match self {
+            Interface::Small => 0.85,
+            Interface::Normal => 1.,
+            // The panels are laid out for no less than 960 by 540.
+            Interface::Large => {
+                let most = (logical[0] / 960.).min(logical[1] / 540.);
+                ((auto * 1.25).min(most) / auto).max(1.)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +170,8 @@ pub struct State {
     pub time: f32,
     /// Which danger the UNDER ATTACK plate goes to next.
     pub danger_next: usize,
+    pub interface: Interface,
+    pub hand: hand::Hand,
 }
 
 impl Default for State {
@@ -153,6 +190,8 @@ impl Default for State {
             replay: None,
             time: 0.,
             danger_next: 0,
+            interface: Interface::Normal,
+            hand: hand::Hand::default(),
         }
     }
 }
@@ -189,6 +228,8 @@ pub enum Action {
     ClosePanel,
     /// Pick out a tank or warship of ours and look at it.
     GotoUnit(u32),
+    /// Pick up every tank of ours.
+    AllTanks,
     /// Dragged: the commitment lever.
     Lever,
     NoteDone(notes::Note),
@@ -196,6 +237,7 @@ pub enum Action {
     NoteOpen(notes::Note),
     /// Staff notes on or off.
     ToggleNotes,
+    InterfaceSize(Interface),
     /// Turn one of the volumes up or down a step.
     Volume(Channel, i8),
     Mute,
@@ -226,7 +268,7 @@ pub struct View<'a> {
     pub sketch: Option<&'a Pixels>,
 }
 
-pub use field::{cluster_words, orders as orders_unit};
+pub use field::cluster_words;
 pub use hud::{lever_value, site};
 pub use widgets::brief;
 
@@ -243,8 +285,9 @@ pub fn build(view: &View, canvas: &mut Canvas) {
         (Screen::Loading, _) => start::loading(view, canvas),
         (Screen::Ground, Some(session)) => ground::draw(view, session, canvas),
         (Screen::Match, Some(session)) => {
-            labels::draw(view, session, canvas);
+            // Names come last: they give way to every sign and panel.
             hud::draw(view, session, canvas);
+            labels::draw(view, session, canvas);
             end::verdict(view, session, canvas);
         }
         (Screen::Report, Some(session)) => {

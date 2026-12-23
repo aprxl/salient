@@ -6,7 +6,10 @@ use crate::{
     settings::Settings,
     shell::Shell,
     sound::device::Output,
-    ui::canvas::{Canvas, PANES},
+    ui::{
+        canvas::{Canvas, PANES},
+        hand::Pointer,
+    },
 };
 use atomos::{
     frame::FrameScheduler,
@@ -20,7 +23,7 @@ use winit::{
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
-    window::{Window, WindowId},
+    window::{CursorIcon, Window, WindowId},
 };
 
 /// Screens a second the arrow keys pan by.
@@ -52,6 +55,8 @@ struct View {
     /// Which world texture is behind the interface.
     background: u64,
     speakers: Output,
+    /// The mouse pointer's present shape.
+    cursor: CursorIcon,
     /// The settings as last written.
     saved: Settings,
 }
@@ -85,6 +90,7 @@ impl View {
             minimized: false,
             background: 0,
             speakers,
+            cursor: CursorIcon::Default,
             saved,
         }
     }
@@ -133,12 +139,15 @@ impl View {
                     ElementState::Released => self.shell.release(self.input.shift()),
                 }
             }
-            // A right click puts down whatever is in hand.
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Right,
                 ..
-            } => self.shell.state.aim = None,
+            } => {
+                let p = self.pointer(self.input.mouse_position());
+                self.shell.pointer_moved(p);
+                self.shell.right_click();
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {
                     MouseScrollDelta::LineDelta(_, y) => *y,
@@ -199,6 +208,17 @@ impl View {
             self.renderer.set_background(self.shell.world_view());
         }
         let panes = self.shell.interface();
+        let cursor = match self.shell.cursor() {
+            Pointer::Arrow => CursorIcon::Default,
+            Pointer::Select => CursorIcon::Pointer,
+            Pointer::Send => CursorIcon::Crosshair,
+            Pointer::Barred => CursorIcon::NotAllowed,
+            Pointer::Carry => CursorIcon::Grabbing,
+        };
+        if cursor != self.cursor {
+            self.cursor = cursor;
+            self.window.set_cursor(cursor);
+        }
         for (layer, ops) in self.layers.iter().zip(&panes) {
             Canvas::paint(ops, layer);
         }

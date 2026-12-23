@@ -22,9 +22,10 @@ pub use state::{
 pub use systems::boats::Boat;
 pub use systems::buildings::{Building, BuildingId, BuildingKind, PriceCut};
 pub use systems::diplomacy::Relation;
+pub use systems::pockets::{Pocket, SeizeEstimate, Seizure};
 pub use systems::queries::{
-    ClusterPreview, CollapseLimit, FrontReport, Gain, Modifier, PopulationBreakdown, UnitOffer,
-    UnitReport, UnitStatus, Verdict,
+    ClusterPreview, CollapseLimit, FrontReport, Gain, Modifier, OutpostStats, PopulationBreakdown,
+    UnitOffer, UnitReport, UnitStatus, Verdict,
 };
 pub use systems::strikes::{FlakArea, Strike, StrikeKind, StrikeQuote};
 pub use systems::trade::{Trader, TraderKind};

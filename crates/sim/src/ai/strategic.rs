@@ -2,8 +2,8 @@
 
 use crate::Verdict;
 use crate::balance::{
-    FLAK_MISSILE, FLAK_NUKE, FLAK_RADIUS, OUTPOST_RADIUS, SILO_RANGE, SILO_RANGE_PER_LEVEL,
-    TANK_RADIUS, WARSHIP_RANGE,
+    FLAK_MISSILE, FLAK_NUKE, FLAK_RADIUS, SILO_RANGE, SILO_RANGE_PER_LEVEL, TANK_RADIUS,
+    WARSHIP_RANGE, outpost_radius,
 };
 use crate::command::{Command, Refusal, check};
 use crate::state::{NationId, Target, World};
@@ -428,18 +428,17 @@ pub(super) fn break_outpost(ctx: &mut Ctx, me: &mut Mind, foe: NationId) -> bool
             .map(|&c| ctx.geo.distance(c, cell))
             .fold(f32::MAX, f32::min)
     };
-    let Some((far, post)) = world
+    // Of those in reach of the line, the strongest first, then the nearest.
+    let Some((_, _, post)) = world
         .buildings()
         .iter()
         .filter(|b| b.owner == foe && b.kind == BuildingKind::Outpost && b.active())
-        .map(|b| (near(b.cell), b.cell))
-        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|b| (near(b.cell), b.level, b.cell))
+        .filter(|&(far, level, _)| far <= outpost_radius(level) as f32 * 2.0)
+        .min_by(|a, b| b.1.cmp(&a.1).then(a.0.total_cmp(&b.0)))
     else {
         return false;
     };
-    if far > OUTPOST_RADIUS as f32 * 2.0 {
-        return false;
-    }
     let flying = world
         .strikes()
         .iter()

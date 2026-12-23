@@ -67,7 +67,8 @@ impl World {
         self.relation(a, b).embargo != [false; 2]
     }
 
-    /// Whether either is attacking the other, on land or from a beachhead.
+    /// Whether either is attacking the other, on land or from a beachhead, or
+    /// seizing a pocket of its ground.
     pub fn at_war(&self, a: NationId, b: NationId) -> bool {
         let pair = |x: NationId, y: NationId| (x == a && y == b) || (x == b && y == a);
         self.attacks
@@ -77,10 +78,12 @@ impl World {
                 .landings
                 .iter()
                 .any(|l| l.target.is_some_and(|t| pair(l.nation, t)))
-            || self
-                .units
-                .iter()
-                .any(|u| u.objective.is_some_and(|t| pair(u.owner, t)))
+            || self.seizures.iter().any(|s| pair(s.attacker, s.target))
+            || self.units.iter().any(|u| {
+                [u.objective, u.quarry]
+                    .iter()
+                    .any(|t| t.is_some_and(|t| pair(u.owner, t)))
+            })
     }
 
     pub fn is_traitor(&self, id: NationId) -> bool {
@@ -117,6 +120,7 @@ impl World {
                 unit.objective = None;
             }
         }
+        self.seizures.retain(|s| !pair(s.attacker, s.target));
         let events = &mut self.events;
         self.attacks.retain(|attack| {
             let between = matches!(attack.target, Target::Nation(t) if pair(attack.attacker, t));

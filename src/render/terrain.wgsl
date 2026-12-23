@@ -339,12 +339,12 @@ fn fragment(v: Varyings) -> @location(0) vec4f {
             // The player's land barely takes a wash, so the country keeps its
             // own colour; an inner glow and a gilt rim carry the ownership.
             ground = mix(ground, printed, mix(0.08, 0.18, far) * bare * held);
-            let glow = 1.0 - smoothstep(0.4, 6.0 + footprint * 8.0, edge);
-            ground = mix(ground, ink * 1.3 + vec3f(0.03), glow * glow * 0.85 * held);
+            let glow = 1.0 - smoothstep(0.4, 4.2 + footprint * 6.0, edge);
+            ground = mix(ground, ink * 1.3 + vec3f(0.03), glow * glow * 0.7 * held);
             let rim = 1.0 - smoothstep(0.2, 1.6 + footprint * 2.2, edge);
-            ground = mix(ground, srgb(255.0, 226.0, 140.0), rim * 0.8 * held);
+            ground = mix(ground, srgb(255.0, 226.0, 140.0), rim * 0.7 * held);
         } else {
-            let strength = (mix(0.20, 0.43, far) + band * mix(0.42, 0.34, far)) * bare;
+            let strength = (mix(0.18, 0.40, far) + band * mix(0.32, 0.28, far)) * bare;
             ground = mix(ground, printed, strength * held);
         }
     } else if player != 0u {
@@ -409,9 +409,9 @@ fn fragment(v: Varyings) -> @location(0) vec4f {
         let crawl = noise(cell / 5.0 + vec2f(time * 0.11, -time * 0.07)).r;
         let spark = noise(cell / 2.3 + vec2f(-time * 0.29, time * 0.23)).g;
         let swarm = smoothstep(0.52, 0.72, crawl * 0.6 + spark * 0.4 + fire * 0.12);
-        color = mix(color, srgb(56.0, 18.0, 10.0), fire * (1.0 - swarm) * 0.55);
-        color += srgb(255.0, 156.0, 52.0) * swarm * fire * 1.4;
-        color += srgb(255.0, 232.0, 170.0) * smoothstep(0.75, 0.9, spark) * fire * fire * 0.8;
+        color = mix(color, srgb(56.0, 18.0, 10.0), fire * (1.0 - swarm) * 0.35);
+        color += srgb(255.0, 156.0, 52.0) * swarm * fire * fire * 0.8;
+        color += srgb(255.0, 232.0, 170.0) * smoothstep(0.75, 0.9, spark) * fire * fire * 0.4;
     }
 
     // Water and frozen rivers, with shorelines wandering below cell scale.

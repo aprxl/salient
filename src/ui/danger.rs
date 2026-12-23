@@ -13,7 +13,7 @@ use super::{
 use crate::{
     game::{
         Session,
-        danger::{Incoming, Invasion},
+        danger::{Incoming, Invasion, Pressed},
     },
     render::{Heightfield, flight_point},
 };
@@ -26,8 +26,12 @@ const DARK: [u8; 3] = [22, 14, 10];
 
 /// An invasion board and an incoming card, in interface units.
 pub const BOARD: [f32; 2] = [164., 56.];
-const CARD: [f32; 2] = [186., 66.];
-const EDGE: [f32; 2] = [180., 44.];
+const CARD: [f32; 2] = [152., 44.];
+const EDGE: [f32; 2] = [156., 40.];
+/// Height of the small flag a settled invasion flies.
+const FLAG: f32 = 22.;
+/// How far from its target a course is still drawn.
+const RUN_IN: f32 = 260.;
 /// Room outside an edge sign for the point on it.
 const OUT: f32 = 37.;
 /// Seconds a new board takes to slam down.
@@ -105,10 +109,10 @@ impl Placer {
                     h,
                 );
                 let cost = self.crowding(r);
-                if best.is_none_or(|b| cost < b.0) {
+                if best.is_none_or(|b| cost < b.0 - 1.) {
                     best = Some((cost, r));
                 }
-                if cost <= 0. {
+                if cost < 1. {
                     break 'search;
                 }
             }
@@ -143,15 +147,16 @@ impl Placer {
                 let y = (at[1] + dy).clamp(inset[1], self.size[1] - inset[1]);
                 let r = Rect::new(x - w * 0.5, y - h * 0.5, w, h);
                 let cost = self.crowding(r);
-                if best.is_none_or(|b| cost < b.0) {
+                if best.is_none_or(|b| cost < b.0 - 1.) {
                     best = Some((cost, r));
                 }
-                if cost <= 0. {
+                if cost < 1. {
                     break 'search;
                 }
             }
         }
         let r = best.expect("tried somewhere").1;
+
         self.claim(r);
         r
     }
@@ -274,7 +279,8 @@ pub fn draw(view: &View, session: &Session, c: &mut Canvas) {
     let danger = &session.danger;
     c.on(Pane::Danger, |c| {
         for invasion in &danger.invasions {
-            front(&scene, c, invasion, pulse);
+            let loud = invasion.loud(view.state.time);
+            front(&scene, c, invasion, loud.then_some(pulse));
         }
         flights(&scene, c);
         // A salvo on one spot is one marked spot, closing for the first.
@@ -299,53 +305,85 @@ pub fn draw(view: &View, session: &Session, c: &mut Canvas) {
         // No sign is laid over a missile, or over where it will fall.
         for spot in in_the_way(&scene, c) {
             placer.claim(spot);
+            c.keepout.push(spot);
         }
         boards(&scene, c, &mut placer, pulse);
         cards(&scene, c, &mut placer, pulse);
     });
 }
 
-/// The pressed stretch of border: a thick hazard line with teeth pointing into
-/// our land, unlike any ordinary frontier.
-fn front(scene: &Scene, c: &mut Canvas, invasion: &Invasion, pulse: f32) {
-    let strokes: Vec<_> = invasion
-        .border
+/// The pressed stretch of border: one smooth hazard line with teeth pointing
+/// into our land, unlike any ordinary frontier. Once the news is old (`loud`
+/// is `None`) it thins to a still red line with a tooth here and there.
+fn front(scene: &Scene, c: &mut Canvas, invasion: &Invasion, loud: Option<f32>) {
+    let pulse = loud.unwrap_or(0.);
+    let lines: Vec<Vec<([f32; 2], Pressed)>> = invasion
+        .lines
         .iter()
-        .filter_map(|p| {
-            let along = [-p.inward[1] * 2.1, p.inward[0] * 2.1];
-            let a = scene.point(c, [p.at[0] - along[0], p.at[1] - along[1]], 0.5)?;
-            let b = scene.point(c, [p.at[0] + along[0], p.at[1] + along[1]], 0.5)?;
-            let odd = (p.at[0] as u32 / 6 + p.at[1] as u32 / 6) % 2 == 1;
-            Some((a, b, odd, p))
+        .map(|line| {
+            line.iter()
+                .filter_map(|&p| Some((scene.point(c, p.at, 0.5)?, p)))
+                .collect()
         })
         .collect();
-    for &(a, b, ..) in &strokes {
-        c.line(a, b, 12. + 3. * pulse, rgba(DARK, 235));
+    let (under, over) = if loud.is_some() {
+        (11. + 3. * pulse, 5.5 + 2.5 * pulse)
+    } else {
+        (5.5, 2.5)
+    };
+    let points: Vec<Vec<[f32; 2]>> = lines
+        .iter()
+        .map(|line| {
+            let mut out: Vec<[f32; 2]> = Vec::new();
+            // Points closer than the line is wide would only kink it.
+            for &(q, _) in line {
+                if out
+                    .last()
+                    .is_none_or(|l| (q[0] - l[0]).hypot(q[1] - l[1]) > under * 0.4)
+                {
+                    out.push(q);
+                }
+            }
+            out
+        })
+        .collect();
+    for line in &points {
+        stroke(c, line, under, rgba(DARK, 235));
     }
     let bright = [255, (150. + 80. * pulse) as u8, 30];
-    for &(a, b, odd, _) in &strokes {
-        let color = if odd { bright } else { ALARM };
-        c.line(a, b, 6. + 3. * pulse, rgba(color, 255));
+    for line in &points {
+        stroke(c, line, over, rgba(ALARM, 255));
+        if loud.is_some() {
+            for piece in line.chunks(5).step_by(2) {
+                stroke(c, piece, over, rgba(bright, 255));
+            }
+        }
     }
     let size = c.size;
-    for &(a, b, _, p) in strokes.iter().step_by(4) {
-        let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-        if mid[0] < 0. || mid[1] < 0. || mid[0] > size[0] || mid[1] > size[1] {
-            continue;
+    let apart = if loud.is_some() { 34. } else { 90. };
+    for line in &lines {
+        let mut run = apart * 0.5;
+        for pair in line.windows(2) {
+            let ((a, p), (b, _)) = (pair[0], pair[1]);
+            run += (b[0] - a[0]).hypot(b[1] - a[1]);
+            if run < apart || a[0] < 0. || a[1] < 0. || a[0] > size[0] || a[1] > size[1] {
+                continue;
+            }
+            run = 0.;
+            let d = scene.heading(c, p.at, p.inward);
+            let reach = if loud.is_some() { 9. + 5. * pulse } else { 6. };
+            let tip = [a[0] + d[0] * (reach + 5.), a[1] + d[1] * (reach + 5.)];
+            let base = [a[0] + d[0] * 4., a[1] + d[1] * 4.];
+            let side = [-d[1] * 6., d[0] * 6.];
+            c.poly(
+                &[
+                    [base[0] + side[0], base[1] + side[1]],
+                    tip,
+                    [base[0] - side[0], base[1] - side[1]],
+                ],
+                rgba(YELLOW, 240),
+            );
         }
-        let d = scene.heading(c, p.at, p.inward);
-        let reach = 9. + 5. * pulse;
-        let tip = [mid[0] + d[0] * (reach + 5.), mid[1] + d[1] * (reach + 5.)];
-        let base = [mid[0] + d[0] * 5., mid[1] + d[1] * 5.];
-        let side = [-d[1] * 6., d[0] * 6.];
-        c.poly(
-            &[
-                [base[0] + side[0], base[1] + side[1]],
-                tip,
-                [base[0] - side[0], base[1] - side[1]],
-            ],
-            rgba(YELLOW, 240),
-        );
     }
 }
 
@@ -422,6 +460,11 @@ fn ring(c: &mut Canvas, points: &[[f32; 2]], width: f32, color: [u8; 4]) {
     c.poly(&outline, color);
 }
 
+/// A strike that will hit none of our works, and so is only marked.
+fn quiet(strike: &Incoming) -> bool {
+    strike.kind == StrikeKind::Missile && strike.threatened.is_empty()
+}
+
 /// The ground a strike will take, filled and pulsing, with a ring closing in
 /// on it as the time runs out.
 fn target(scene: &Scene, c: &mut Canvas, strike: &Incoming, pulse: f32) {
@@ -432,6 +475,12 @@ fn target(scene: &Scene, c: &mut Canvas, strike: &Incoming, pulse: f32) {
         return;
     };
     if area.len() < 3 {
+        return;
+    }
+    if quiet(strike) {
+        // Nothing of ours is under it: say where, and no more.
+        ring(c, &area, 3., rgba(DARK, 150));
+        ring(c, &area, 1.5, rgba(YELLOW, 190));
         return;
     }
     let fill = rgba(ALARM, (55. + 55. * pulse) as u8);
@@ -523,31 +572,29 @@ fn along(scene: &Scene, c: &Canvas, f: &Flight, t: f32) -> Option<[f32; 2]> {
         .map(|[x, y]| [x / c.scale, y / c.scale])
 }
 
-/// The courses, from launch to target.
+/// The last stretch of each course that ends on us: a short trail behind the
+/// missile, and dashes on to the target once it is near. The rest of a long
+/// flight says nothing the dart does not.
 fn flights(scene: &Scene, c: &mut Canvas) {
-    for f in each_flight(scene) {
+    for f in each_flight(scene).into_iter().filter(|f| f.ours_to_fear) {
         const PIECES: u32 = 20;
-        let points: Vec<_> = (0..=PIECES)
-            .filter_map(|i| along(scene, c, &f, i as f32 / PIECES as f32))
-            .collect();
-        if points.len() < 2 {
-            continue;
-        }
         let share = (f.at * 10.).floor() / 10.;
-        let flown = ((share * points.len() as f32) as usize).min(points.len() - 1);
-        // What is still to come is dashed.
-        let dashes = |c: &mut Canvas, from: usize, width: f32, color: [u8; 4]| {
-            for pair in points[from..].windows(2).step_by(2) {
-                c.line(pair[0], pair[1], width, color);
-            }
+        let Some(end) = along(scene, c, &f, 1.) else {
+            continue;
         };
-        if !f.ours_to_fear {
-            dashes(c, 0, 1.8, rgba(ink(f.by), 160));
-        } else {
-            stroke(c, &points[..=flown], 8., rgba(DARK, 200));
-            stroke(c, &points[..=flown], 4.5, rgba([255, 150, 30], 255));
-            dashes(c, flown, 6., rgba(DARK, 190));
-            dashes(c, flown, 3., rgba(PAPER, 255));
+        let near = |p: &[f32; 2]| (p[0] - end[0]).hypot(p[1] - end[1]) < RUN_IN;
+        let part = |from: f32, to: f32| -> Vec<[f32; 2]> {
+            (0..=PIECES)
+                .filter_map(|i| along(scene, c, &f, from + (to - from) * i as f32 / PIECES as f32))
+                .collect()
+        };
+        let trail = part((share - 0.12).max(0.), share);
+        let ahead: Vec<_> = part(share, 1.).into_iter().filter(near).collect();
+        stroke(c, &trail, 6., rgba(DARK, 200));
+        stroke(c, &trail, 3., rgba([255, 150, 30], 255));
+        for pair in ahead.windows(2).step_by(2) {
+            c.line(pair[0], pair[1], 4., rgba(DARK, 180));
+            c.line(pair[0], pair[1], 2., rgba(PAPER, 255));
         }
     }
 }
@@ -555,7 +602,7 @@ fn flights(scene: &Scene, c: &mut Canvas) {
 /// The missiles themselves, never smaller than can be followed.
 fn heads(scene: &Scene, c: &mut Canvas) {
     let mut flights = each_flight(scene);
-    flights.sort_by_key(|f| f.ours_to_fear);
+    flights.retain(|f| f.ours_to_fear);
     for f in flights {
         let (Some(at), Some(next)) = (
             along(scene, c, &f, f.at),
@@ -564,16 +611,16 @@ fn heads(scene: &Scene, c: &mut Canvas) {
             continue;
         };
         let d = unit([next[0] - at[0], next[1] - at[1]]);
-        let long = match (f.ours_to_fear, f.kind) {
-            (false, _) => 16.,
-            (true, StrikeKind::Missile) => 32.,
-            (true, _) => 44.,
+        let long = if f.kind == StrikeKind::Missile {
+            26.
+        } else {
+            36.
         };
-        dart(c, at, d, long, ink(f.by), f.ours_to_fear);
+        dart(c, at, d, long, ink(f.by));
     }
 }
 
-fn dart(c: &mut Canvas, at: [f32; 2], d: [f32; 2], long: f32, team: [u8; 3], loud: bool) {
+fn dart(c: &mut Canvas, at: [f32; 2], d: [f32; 2], long: f32, team: [u8; 3]) {
     let n = [-d[1], d[0]];
     let p = |along: f32, side: f32| {
         [
@@ -581,13 +628,11 @@ fn dart(c: &mut Canvas, at: [f32; 2], d: [f32; 2], long: f32, team: [u8; 3], lou
             at[1] + (d[1] * along + n[1] * side) * long,
         ]
     };
-    if loud {
-        c.disc(at, long * 0.72, rgba(DARK, 90));
-        c.poly(
-            &[p(-0.45, 0.14), p(-1.05, 0.), p(-0.45, -0.14)],
-            rgba([255, 170, 40], 255),
-        );
-    }
+    c.disc(at, long * 0.72, rgba(DARK, 90));
+    c.poly(
+        &[p(-0.45, 0.14), p(-1.05, 0.), p(-0.45, -0.14)],
+        rgba([255, 170, 40], 255),
+    );
     let body = [
         p(0.55, 0.),
         p(0.2, 0.17),
@@ -625,14 +670,19 @@ fn in_the_way(scene: &Scene, c: &Canvas) -> Vec<Rect> {
         .incoming
         .iter()
         .filter(|s| s.kind != StrikeKind::Mirv || s.carrier)
-        .filter_map(|s| scene.point(c, s.target, 0.5))
-        .map(|p| square(p, 22.));
+        .filter_map(|s| {
+            let at = scene.point(c, s.target, 0.5)?;
+            let edge = scene.point(c, [s.target[0] + s.radius, s.target[1]], 0.5)?;
+            Some(square(at, (edge[0] - at[0]).abs().clamp(22., 60.)))
+        });
     heads.chain(targets).collect()
 }
 
 /// A warning triangle over each of our buildings in the way.
 fn threatened(scene: &Scene, c: &mut Canvas, marked: &mut Vec<[f32; 2]>, pulse: f32) {
+    // A carpet's circles say it already; a triangle on each work does not.
     let ours = scene.session.danger.incoming.iter();
+    let ours = ours.filter(|s| s.kind != StrikeKind::Mirv || s.carrier);
     for &at in ours.flat_map(|s| &s.threatened) {
         let Some(p) = scene.point(c, at, 0.5) else {
             continue;
@@ -640,7 +690,7 @@ fn threatened(scene: &Scene, c: &mut Canvas, marked: &mut Vec<[f32; 2]>, pulse: 
         // Far off, one triangle stands for a huddle of works.
         if marked
             .iter()
-            .any(|m| (m[0] - p[0]).abs() < 20. && (m[1] - p[1]).abs() < 18.)
+            .any(|m| (m[0] - p[0]).abs() < 48. && (m[1] - p[1]).abs() < 40.)
         {
             continue;
         }
@@ -731,19 +781,19 @@ fn leader(c: &mut Canvas, r: Rect, to: [f32; 2]) {
 
 /// The point on a sign at the screen's edge, on the side facing the way it
 /// points.
-fn pointer(c: &mut Canvas, r: Rect, dir: [f32; 2], pulse: f32) {
+fn pointer(c: &mut Canvas, r: Rect, dir: [f32; 2], pulse: f32, size: f32) {
     let mid = r.centre();
     let reach = (r.w * 0.5 / dir[0].abs().max(1e-4)).min(r.h * 0.5 / dir[1].abs().max(1e-4));
     let out = reach + 3. + 3. * pulse;
     let base = [mid[0] + dir[0] * out, mid[1] + dir[1] * out];
-    let tip = [base[0] + dir[0] * 30., base[1] + dir[1] * 30.];
-    let side = [-dir[1] * 15., dir[0] * 15.];
+    let tip = [base[0] + dir[0] * 30. * size, base[1] + dir[1] * 30. * size];
+    let side = [-dir[1] * 15. * size, dir[0] * 15. * size];
     // Notched at the back, so that it cannot be read as pointing any other way.
     let tri = [
         [base[0] + side[0], base[1] + side[1]],
         tip,
         [base[0] - side[0], base[1] - side[1]],
-        [base[0] + dir[0] * 11., base[1] + dir[1] * 11.],
+        [base[0] + dir[0] * 11. * size, base[1] + dir[1] * 11. * size],
     ];
     ring(c, &tri, 6., rgba(DARK, 255));
     c.poly(&tri, rgba(YELLOW, 255));
@@ -782,6 +832,31 @@ fn boards(scene: &Scene, c: &mut Canvas, placer: &mut Placer, pulse: f32) {
         }
     }
     for &(invasion, at, d) in &pinned {
+        if !invasion.loud(time) {
+            let size = flag_size(scene, invasion);
+            let room = placer.place(at, [-d[0], -d[1]], 20., size);
+            // Pointed at, the whole board comes back where the flag flew.
+            let [mx, my] = room.centre();
+            let grown = Rect::new(mx - BOARD[0] * 0.5, my - BOARD[1] * 0.5, BOARD[0], BOARD[1]);
+            let back = c.hovered(room.inset(-8.));
+            let small = [at[0] - d[0] * 6., at[1] - d[1] * 6.];
+            arrow(c, small, d, 0.55, ink(invasion.nation));
+            if back {
+                board(scene, c, grown, invasion, 1., pulse);
+                c.keepout.push(grown);
+            } else {
+                // Crowded out of its place, it is tied back to its arrow.
+                if !room.inset(-60.).contains(at) {
+                    leader(c, room, [at[0] - d[0] * 16., at[1] - d[1] * 16.]);
+                }
+                flag(scene, c, room, invasion);
+                c.keepout.push(room);
+            }
+            c.keepout
+                .push(Rect::new(at[0] - 20., at[1] - 20., 40., 40.));
+            scene.goes_to(c, room, invasion.anchor);
+            continue;
+        }
         let slam = invasion
             .since
             .map_or(1., |s| ((time - s) / SLAM).clamp(0., 1.));
@@ -800,13 +875,24 @@ fn boards(scene: &Scene, c: &mut Canvas, placer: &mut Placer, pulse: f32) {
         );
         leader(c, r, [at[0] - d[0] * 30., at[1] - d[1] * 30.]);
         board(scene, c, r, invasion, grow, pulse);
+        c.keepout.push(room);
+        c.keepout
+            .push(Rect::new(at[0] - 34., at[1] - 34., 68., 68.));
         scene.goes_to(c, room, invasion.anchor);
     }
     for invasion in away {
         let dir = scene.bearing(invasion.anchor);
+        if !invasion.loud(time) {
+            let r = placer.edge(dir, flag_size(scene, invasion));
+            flag(scene, c, r, invasion);
+            pointer(c, r, dir, 0., 0.6);
+            c.keepout.push(r);
+            scene.goes_to(c, r, invasion.anchor);
+            continue;
+        }
         let r = placer.edge(dir, EDGE);
         enamel(c, r, 5., pulse);
-        pointer(c, r, dir, pulse);
+        pointer(c, r, dir, pulse, 1.);
         let word = if invasion.landing {
             "LANDING"
         } else {
@@ -815,7 +901,7 @@ fn boards(scene: &Scene, c: &mut Canvas, placer: &mut Placer, pulse: f32) {
         fitted(
             c,
             word,
-            [r.x + r.w * 0.5, r.y + 5.],
+            [r.x + r.w * 0.5, r.y + 4.],
             15.,
             r.w - 18.,
             Align::Centre,
@@ -825,12 +911,58 @@ fn boards(scene: &Scene, c: &mut Canvas, placer: &mut Placer, pulse: f32) {
             c,
             invasion.nation,
             r.x + r.w * 0.5,
-            r.y + 22.,
+            r.y + 21.,
             r.w - 18.,
             12.,
         );
+        c.keepout.push(r);
         scene.goes_to(c, r, invasion.anchor);
     }
+}
+
+/// The invader's name, cut to its first word for a flag.
+fn short(scene: &Scene, nation: NationId) -> String {
+    let name = scene.name(nation);
+    name.split(' ').next().unwrap_or("?").to_string()
+}
+
+fn flag_size(scene: &Scene, invasion: &Invasion) -> [f32; 2] {
+    let name = short(scene, invasion.nation);
+    [fonts::width(&name, Face::Stencil, 13.) + 40., FLAG]
+}
+
+/// A settled invasion: a swallow-tailed flag with the invader's colour and
+/// name, barred at the hoist like the board it came from.
+fn flag(scene: &Scene, c: &mut Canvas, r: Rect, invasion: &Invasion) {
+    let cloth = [
+        [r.x, r.y],
+        [r.x + r.w, r.y],
+        [r.x + r.w - 7., r.y + r.h * 0.5],
+        [r.x + r.w, r.y + r.h],
+        [r.x, r.y + r.h],
+    ];
+    ring(c, &cloth, 4., rgba(DARK, 250));
+    c.poly(&cloth, rgba(DEEP, 255));
+    c.fill(Rect::new(r.x, r.y, 6., r.h), rgba(YELLOW, 255));
+    for i in 0..3 {
+        c.fill(
+            Rect::new(r.x, r.y + 2. + i as f32 * 7., 6., 3.),
+            rgba(DARK, 255),
+        );
+    }
+    swatch(c, [r.x + 11., r.y + 6.], 10., invasion.nation);
+    c.frame(
+        Rect::new(r.x + 10., r.y + 5., 12., 12.),
+        1.5,
+        rgba(PAPER, 255),
+    );
+    c.stencil(
+        &short(scene, invasion.nation),
+        [r.x + 27., r.y + 3.],
+        13.,
+        rgba(PAPER, 255),
+        Align::Left,
+    );
 }
 
 /// A swatch and a name, centred.
@@ -902,7 +1034,7 @@ const CARDS: usize = 4;
 /// Which strikes share a card: all the warheads of one carpet, and whatever
 /// lands close together. The reach grows until the cards are few.
 fn gather(marks: &[Mark]) -> Vec<Vec<usize>> {
-    let mut reach = 150.0f32;
+    let mut reach = 220.0f32;
     loop {
         let mut groups: Vec<Vec<usize>> = Vec::new();
         for (i, m) in marks.iter().enumerate() {
@@ -959,6 +1091,7 @@ fn cards(scene: &Scene, c: &mut Canvas, placer: &mut Placer, pulse: f32) {
         .danger
         .incoming
         .iter()
+        .filter(|strike| !quiet(strike))
         .map(|strike| {
             let point = scene
                 .point(c, strike.target, 0.5)
@@ -969,6 +1102,13 @@ fn cards(scene: &Scene, c: &mut Canvas, placer: &mut Placer, pulse: f32) {
                 carpet: (strike.kind == StrikeKind::Mirv && !strike.carrier).then_some(strike.by),
             }
         })
+        .collect();
+    let told: Vec<&Incoming> = scene
+        .session
+        .danger
+        .incoming
+        .iter()
+        .filter(|strike| !quiet(strike))
         .collect();
     let volleys = gather(&marks).into_iter().map(|group| {
         // The card hangs from the middle of what it speaks for.
@@ -984,10 +1124,7 @@ fn cards(scene: &Scene, c: &mut Canvas, placer: &mut Placer, pulse: f32) {
                 marks[group[0]].at
             },
             seen,
-            strikes: group
-                .iter()
-                .map(|&i| &scene.session.danger.incoming[i])
-                .collect(),
+            strikes: group.iter().map(|&i| told[i]).collect(),
         }
     });
     for volley in volleys {
@@ -999,31 +1136,34 @@ fn cards(scene: &Scene, c: &mut Canvas, placer: &mut Placer, pulse: f32) {
         let mut from: Vec<NationId> = strikes.iter().map(|s| s.by).collect();
         from.sort_unstable();
         from.dedup();
+        let low = strikes.iter().fold(1.0f32, |m, s| m.min(s.chance));
+        let high = strikes.iter().fold(0.0f32, |m, s| m.max(s.chance));
         if !volley.seen {
             let r = placer.edge(volley.at, EDGE);
-            enamel(c, r, 5., pulse);
-            pointer(c, r, volley.at, pulse);
+            enamel(c, r, 4., pulse);
+            pointer(c, r, volley.at, pulse, 0.8);
             // The pocket version counts rather than lists.
             let short = if what.contains('+') {
                 format!("{} STRIKES", strikes.len())
             } else {
                 what
             };
-            fitted(c, &short, [r.x + 9., r.y + 5.], 16., r.w - 62., Align::Left);
+            fitted(c, &short, [r.x + 9., r.y + 4.], 15., r.w - 54., Align::Left);
             c.stencil(
                 &eta,
                 [r.x + r.w - 9., r.y + 3.],
-                20.,
+                18.,
                 rgba(YELLOW, 255),
                 Align::Right,
             );
             if let [one] = from[..] {
-                named(scene, c, one, r.x + r.w * 0.5, r.y + 24., r.w - 18., 11.);
+                named(scene, c, one, r.x + r.w * 0.5, r.y + 22., r.w - 18., 11.5);
             } else {
                 let many = format!("FROM {} NATIONS", from.len());
                 let x = r.x + r.w * 0.5;
-                fitted(c, &many, [x, r.y + 25.], 11., r.w - 18., Align::Centre);
+                fitted(c, &many, [x, r.y + 23.], 11.5, r.w - 18., Align::Centre);
             }
+            c.keepout.push(r);
             scene.goes_to(c, r, first.target);
             continue;
         }
@@ -1042,14 +1182,16 @@ fn cards(scene: &Scene, c: &mut Canvas, placer: &mut Placer, pulse: f32) {
         } else {
             [0., -1.]
         };
-        let r = placer.place(volley.at, away, radius + 16., CARD);
+        // A third line only where there is flak to speak of.
+        let size = [CARD[0], CARD[1] + if high > 0. { 14. } else { 0. }];
+        let r = placer.place(volley.at, away, radius + 14., size);
         leader(c, r, volley.at);
-        enamel(c, r, 5., pulse);
-        fitted(c, &what, [r.x + 10., r.y + 7.], 20., r.w - 72., Align::Left);
+        enamel(c, r, 4., pulse);
+        fitted(c, &what, [r.x + 9., r.y + 5.], 16., r.w - 54., Align::Left);
         c.stencil(
             &eta,
-            [r.x + r.w - 10., r.y + 4.],
-            27.,
+            [r.x + r.w - 9., r.y + 3.],
+            21.,
             rgba(YELLOW, 255),
             Align::Right,
         );
@@ -1057,36 +1199,35 @@ fn cards(scene: &Scene, c: &mut Canvas, placer: &mut Placer, pulse: f32) {
             [one] => format!("FROM {}", scene.name(one)),
             _ => format!("FROM {} NATIONS", from.len()),
         };
-        swatch(c, [r.x + 10., r.y + 33.], 11., from[0]);
+        swatch(c, [r.x + 9., r.y + 27.], 10., from[0]);
         c.frame(
-            Rect::new(r.x + 9., r.y + 32., 13., 13.),
+            Rect::new(r.x + 8., r.y + 26., 12., 12.),
             1.5,
             rgba(PAPER, 255),
         );
         fitted(
             c,
             &sender,
-            [r.x + 28., r.y + 31.],
-            13.,
-            r.w - 38.,
+            [r.x + 25., r.y + 25.],
+            12.,
+            r.w - 34.,
             Align::Left,
         );
-        let low = strikes.iter().fold(1.0f32, |m, s| m.min(s.chance));
-        let high = strikes.iter().fold(0.0f32, |m, s| m.max(s.chance));
-        let flak = if high <= 0. {
-            "no flak cover".to_string()
-        } else if high - low < 0.01 {
-            format!("flak stops it {:.0}%", high * 100.)
-        } else {
-            format!("flak stops {:.0}-{:.0}%", low * 100., high * 100.)
-        };
-        c.figure(
-            flak,
-            [r.x + 10., r.y + 48.],
-            11.,
-            if high > 0. { [190, 240, 200] } else { PAPER },
-            Align::Left,
-        );
+        if high > 0. {
+            let flak = if high - low < 0.01 {
+                format!("flak stops it {:.0}%", high * 100.)
+            } else {
+                format!("flak stops {:.0}-{:.0}%", low * 100., high * 100.)
+            };
+            c.figure(
+                flak,
+                [r.x + 9., r.y + 40.],
+                11.5,
+                [190, 240, 200],
+                Align::Left,
+            );
+        }
+        c.keepout.push(r);
         scene.goes_to(c, r, first.target);
     }
 }

@@ -6,6 +6,7 @@ use crate::event::Event;
 use crate::state::{Attack, MAX_NATIONS, NationId, Pace, Target, Waste, World};
 
 use super::buildings::BuildingKind;
+use super::pockets::{Payer, has_pockets, overrun};
 use super::territory::{gather, mean_weight, set_cell};
 use super::units::UnitKind;
 
@@ -226,8 +227,8 @@ pub(crate) struct Speeds {
     pub assault: f32,
     /// Near the defender's.
     pub guarded: f32,
-    /// Within reach of one of the defender's outposts.
-    pub posted: f32,
+    /// Within reach of one of the defender's outposts, by its level.
+    pub posted: [f32; 3],
 }
 
 impl Speeds {
@@ -236,7 +237,7 @@ impl Speeds {
             plain: advance_speed(ratio, density),
             assault: advance_speed(ratio * TANK_ASSAULT, density),
             guarded: advance_speed(ratio / TANK_GUARD, density),
-            posted: advance_speed(ratio / OUTPOST_ODDS, density),
+            posted: OUTPOST_ODDS.map(|odds| advance_speed(ratio / odds, density)),
         }
     }
 }
@@ -308,8 +309,14 @@ fn fight(world: &mut World, a: NationId, b: NationId, sa: f32, sb: f32) {
             .units
             .iter()
             .any(|u| u.kind == UnitKind::Tank && (u.owner == x || u.owner == y));
-        let taken = if speeds.plain > 0.0 || tanked && speeds.assault > 0.0 {
+        let moving = speeds.plain > 0.0 || tanked && speeds.assault > 0.0;
+        // Their undefended pockets fall even where the front does not move.
+        let pockets = has_pockets(world, y);
+        if moving || pockets {
             gather(world, x, Target::Nation(y), None);
+        }
+        let overrun = overrun(world, x, y, Payer::Nation);
+        let taken = if moving {
             pull(world, x, y);
             // Ground taken against long odds costs far more.
             let opposition = 1.0 / ratio.min(paced(world, x, y, cap)).max(0.5);
@@ -340,6 +347,10 @@ fn fight(world: &mut World, a: NationId, b: NationId, sa: f32, sb: f32) {
             };
             attack.demand = taken.demand;
             record(attack, taken.cells, tick);
+            attack.captured += overrun;
+            if overrun > 0 {
+                attack.last_capture = tick;
+            }
         }
     }
 }
@@ -526,26 +537,28 @@ fn fight_beach(world: &mut World, serial: u32, defence: f32) {
             (rate * ratio(resistance, landing.troops)).min(landing.troops);
         lose(world, target, rate * ratio(landing.troops, resistance));
     }
+    let overrun = overrun(world, x, target, Payer::Landing(index));
     let strength = world.landings[index].troops;
     let speeds = Speeds::new(
         strength / resistance.max(1.0),
         strength / front.max(1) as f32,
     );
-    let taken = if speeds.plain > 0.0 && front > 0 {
-        let opposition = resistance / strength;
-        take(
-            world,
-            x,
-            target,
-            speeds,
-            opposition,
-            Terms::NONE,
-            Some(index),
-        )
-        .cells
-    } else {
-        0
-    };
+    let taken = overrun
+        + if speeds.plain > 0.0 && front > 0 {
+            let opposition = resistance / strength;
+            take(
+                world,
+                x,
+                target,
+                speeds,
+                opposition,
+                Terms::NONE,
+                Some(index),
+            )
+            .cells
+        } else {
+            0
+        };
     let tick = world.tick;
     let landing = &mut world.landings[index];
     landing.front = front;
@@ -723,10 +736,9 @@ fn odds_of(
     let at = ground.at(world, cell);
     // Defences do not stack: the strongest counts.
     let mut hold = held.max(at.outpost).max(at.homeland);
-    let mut speed = if at.outpost > 1.0 {
-        speeds.posted
-    } else {
-        speeds.plain
+    let mut speed = match at.post {
+        0 => speeds.plain,
+        level => speeds.posted[usize::from(level) - 1],
     };
     match (at.spear, at.guard) {
         (true, false) => {
@@ -853,7 +865,8 @@ fn take(
 /// What shapes the defence of the ground `y` holds against `x`.
 pub(crate) struct Ground {
     attacker: NationId,
-    outposts: Vec<u32>,
+    /// Where they stand and their level.
+    outposts: Vec<(u32, u8)>,
     home: u32,
     spears: Vec<[f32; 2]>,
     guards: Vec<[f32; 2]>,
@@ -863,6 +876,8 @@ pub(crate) struct Ground {
 pub(crate) struct Spot {
     /// Multiplier on time and (half as much) on price; 1 for none.
     pub outpost: f32,
+    /// Level of the best outpost covering it, 0 for none.
+    pub post: u8,
     pub homeland: f32,
     /// Defence of cut-off land, or 1.
     pub supply: f32,
@@ -888,7 +903,7 @@ impl Ground {
                 .buildings
                 .iter()
                 .filter(|b| b.owner == y && b.kind == BuildingKind::Outpost && b.active())
-                .map(|b| b.cell)
+                .map(|b| (b.cell, b.level.min(3) as u8))
                 .collect(),
             home: hy * world.map.width + hx,
             spears: tanks(x),
@@ -900,12 +915,20 @@ impl Ground {
         let width = world.map.width;
         let at = [(cell % width) as f32 + 0.5, (cell / width) as f32 + 0.5];
         let near = |p: &[f32; 2]| (p[0] - at[0]).hypot(p[1] - at[1]) <= TANK_RADIUS;
-        let guarded_by_post = self
-            .outposts
-            .iter()
-            .any(|&o| world.distance2(o, cell) <= OUTPOST_RADIUS * OUTPOST_RADIUS);
+        // Overlap never adds up: the highest level that reaches counts.
+        let mut post = 0;
+        for &(o, level) in &self.outposts {
+            let reach = OUTPOST_RADIUS[usize::from(level) - 1];
+            if level > post && world.distance2(o, cell) <= reach * reach {
+                post = level;
+            }
+        }
         Spot {
-            outpost: if guarded_by_post { OUTPOST_HOLD } else { 1.0 },
+            outpost: match post {
+                0 => 1.0,
+                level => OUTPOST_HOLD[usize::from(level) - 1],
+            },
+            post,
             homeland: if world.distance2(self.home, cell) <= HOMELAND_RADIUS * HOMELAND_RADIUS {
                 world.homeland_hold
             } else {

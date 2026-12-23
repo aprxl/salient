@@ -19,6 +19,23 @@ pub struct Group {
     pub complete: bool,
 }
 
+impl Group {
+    /// Whether this is the cluster being looked at: that of the building
+    /// picked out, or one under the pointer.
+    pub fn looked_at(
+        &self,
+        picked: Option<(BuildingKind, [f32; 2])>,
+        pointed: Option<[f32; 2]>,
+    ) -> bool {
+        let holds = |p: [f32; 2]| {
+            self.members
+                .iter()
+                .any(|m| (m[0] - p[0]).hypot(m[1] - p[1]) <= 6.)
+        };
+        picked.is_some_and(|(kind, p)| kind == self.kind && holds(p)) || pointed.is_some_and(holds)
+    }
+}
+
 /// Clusters, and those on the way to being one. Lone buildings and kinds that
 /// gain nothing by standing together are left out.
 pub fn groups(world: &World) -> Vec<Group> {
@@ -255,11 +272,11 @@ pub fn cover(circles: &[([f32; 2], f32)]) -> Vec<Patch> {
         .collect()
 }
 
-/// The painted ground of every completed cluster.
-pub fn clusters(world: &World) -> Vec<Patch> {
+/// The painted ground of the completed clusters that are `wanted`.
+pub fn clusters(world: &World, wanted: impl Fn(&Group) -> bool) -> Vec<Patch> {
     let shapes: Vec<_> = groups(world)
         .into_iter()
-        .filter(|g| g.complete)
+        .filter(|g| g.complete && wanted(g))
         .map(|g| (g.members, margin(g.kind), adapter::marker_kind(g.kind)))
         .collect();
     enclosures(&shapes)
@@ -338,14 +355,6 @@ fn brushed(
         }
     }
     patches
-}
-
-/// Changes whenever [`clusters`] could.
-pub fn signature(world: &World) -> u64 {
-    world.buildings().iter().fold(0, |sum: u64, b| {
-        let owner = u64::from(b.owner) << 33 | u64::from(b.clustered) << 32;
-        sum.wrapping_mul(31).wrapping_add(owner | u64::from(b.id))
-    })
 }
 
 /// With a building of `kind` in hand: our ground, clear to build on, where it

@@ -1,7 +1,7 @@
 //! Cards that stop the game, the closing report and the replay of borders.
 
 use super::{
-    Action, Confirm, View,
+    Action, Confirm, Interface, View,
     canvas::{Align, Canvas, Rect, rgba},
     hud::{ink, swatch},
     kit::materials::{BRASS, Edge, GREEN, INK, RED, Sheet},
@@ -11,7 +11,7 @@ use crate::{
     game::{PLAYER, Session, replay::FRAME_TICKS},
     sound::Volumes,
 };
-use salient_sim::{Phase, StrikeKind};
+use salient_sim::{Command, Phase, StrikeKind};
 
 fn card(c: &mut Canvas, w: f32, h: f32, sheet: Sheet, seed: u32) -> Rect {
     let r = Rect::new((c.size[0] - w) * 0.5, (c.size[1] - h) * 0.5, w, h);
@@ -48,7 +48,7 @@ pub fn verdict(view: &View, session: &Session, c: &mut Canvas) {
     if let Some(confirm) = state.confirm {
         question(session, c, confirm);
     } else if state.menu {
-        menu(c, &state.volumes);
+        menu(c, &state.volumes, state.interface);
     } else {
         outcome(session, c);
     }
@@ -121,8 +121,11 @@ fn outcome(session: &Session, c: &mut Canvas) {
     }
 }
 
-fn menu(c: &mut Canvas, volumes: &Volumes) {
-    let r = card(c, 460., 484. + widgets::VOLUMES + 6., Sheet::Manila, 132);
+fn menu(c: &mut Canvas, volumes: &Volumes, interface: Interface) {
+    // The list of keys closes up, if it must, to keep the card on the screen.
+    let pitch = if c.size[1] < 700. { 15. } else { 19. };
+    let height = 254. + 56. + widgets::VOLUMES + 12. * pitch;
+    let r = card(c, 460., height, Sheet::Manila, 132);
     let mid = r.x + r.w * 0.5;
     c.stencil(
         "STAND EASY",
@@ -175,11 +178,13 @@ fn menu(c: &mut Canvas, volumes: &Volumes) {
     ];
     let set = Rect::new(r.x + 40., r.y + 198., r.w - 80., widgets::VOLUMES);
     widgets::volumes(c, set, volumes, true);
-    let mut y = set.y + set.h + 8.;
+    let sizes = Rect::new(set.x, set.y + set.h + 10., set.w, 42.);
+    super::start::interface_sizes(c, sizes, interface);
+    let mut y = sizes.y + sizes.h + 8.;
     for (key, what) in keys {
         c.figure(key, [r.x + 116., y], 13., INK, Align::Right);
         c.typed(what, [r.x + 132., y], 13., INK);
-        y += 20.;
+        y += pitch;
     }
 }
 
@@ -214,22 +219,23 @@ fn question(session: &Session, c: &mut Canvas, confirm: Confirm) {
                 INK,
             );
         }
-        Confirm::War(_, them) => {
+        Confirm::War(command, them) => {
             let name = session.world.nation(them).map_or("?", |n| n.name);
             c.stamp("WAR", [mid, r.y + 56.], 40., RED, -0.08, 240);
             text(c, format!("We are at peace with {name}."), r.y + 108., INK);
-            text(
-                c,
-                "Sending the tank there opens an attack on them".into(),
-                r.y + 134.,
-                INK,
-            );
-            text(
-                c,
-                "with the troops the lever has set aside.".into(),
-                r.y + 153.,
-                INK,
-            );
+            let why = if matches!(command, Command::Seize { .. }) {
+                [
+                    "Seizing their ground is an act of war,",
+                    "and they may answer it.",
+                ]
+            } else {
+                [
+                    "Sending the tank there opens an attack on them",
+                    "with the troops the lever has set aside.",
+                ]
+            };
+            text(c, why[0].into(), r.y + 134., INK);
+            text(c, why[1].into(), r.y + 153., INK);
         }
         Confirm::Mirv(cell) => {
             let price = session.world.strike_price(PLAYER, StrikeKind::Mirv);

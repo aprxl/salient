@@ -6,11 +6,12 @@ use crate::render::Patch;
 use crate::{
     camera::GameCamera,
     game::{PLAYER, Session, adapter, adapter::Selection, replay::Playback},
-    render::{Options, Overlay, Relations, TerritoryView, WorldRenderer},
+    render::{MarkerKind, Options, Overlay, Relations, TerritoryView, WorldRenderer},
     sound::{self, Director, Moment, Touch},
     ui::{
         self, Action, Aim, Confirm, Replaying, SIZES, Screen, State, View,
         canvas::{Cache, Canvas, Hit, Op, PANES, Rect},
+        hand::{self, Hand, Pointer, Sight, Target},
         input::{Gesture, Router, Surface},
         notes::{self, Facts, Note},
     },
@@ -142,9 +143,20 @@ impl Shell {
         self.dpi * ui::zoom_for(logical)
     }
 
+    /// Physical pixels per unit of the interface as laid out, which the
+    /// player may make smaller or larger than the automatic size.
+    pub(crate) fn ui_scale(&self) -> f32 {
+        self.scale() * self.interface_factor()
+    }
+
+    fn interface_factor(&self) -> f32 {
+        let logical = self.size.map(|n| n as f32 / self.dpi);
+        self.state.interface.factor(logical)
+    }
+
     /// The screen in interface units.
     pub fn ui_size(&self) -> [f32; 2] {
-        let s = self.scale();
+        let s = self.ui_scale();
         self.size.map(|n| n as f32 / s)
     }
 
@@ -176,7 +188,7 @@ impl Shell {
         let z = cell[1] - map.height as f32 * 0.5;
         let y = table.world.heights().at_world(x, z);
         let [px, py] = table.camera.project([x, y, z])?;
-        let s = self.scale();
+        let s = self.ui_scale();
         Some([px / s, py / s])
     }
 
@@ -205,6 +217,7 @@ impl Shell {
         self.background += 1;
         self.chart = None;
         self.state.selection = Selection::None;
+        self.state.hand = Hand::default();
         self.state.aim = None;
         self.state.confirm = None;
         self.state.replay = None;
@@ -442,6 +455,8 @@ impl Shell {
         {
             self.state.aim = None;
         }
+        self.state.hand.muster(world);
+        self.state.hand.tidy(world, self.state.selection);
     }
 
     fn advise(&mut self) {
@@ -494,7 +509,11 @@ impl Shell {
     /// Lay out the interface for this frame.
     pub fn interface(&mut self) -> [Vec<Op>; PANES] {
         let size = self.ui_size();
-        let scale = self.scale();
+        let scale = self.ui_scale();
+        let factor = self.interface_factor();
+        if let Some(session) = &self.session {
+            self.state.hand.muster(&session.world);
+        }
         let view = View {
             state: &self.state,
             session: self.session.as_ref(),
@@ -511,7 +530,12 @@ impl Shell {
         ui::build(&view, &mut canvas);
         self.hits = std::mem::take(&mut canvas.hits);
         self.blockers = std::mem::take(&mut canvas.blockers);
-        std::mem::take(&mut canvas.panes)
+        let mut panes = std::mem::take(&mut canvas.panes);
+        // The window draws at the automatic size; the player's choice is here.
+        if factor != 1. {
+            panes.iter_mut().flatten().for_each(|op| op.enlarge(factor));
+        }
+        panes
     }
 
     /// What the Flak Towers watch between them, to be shown while one of ours
@@ -557,6 +581,26 @@ impl Shell {
         Some(ground::cover(&circles))
     }
 
+    /// While a strike is being aimed, all that stands in the nation under the
+    /// pointer comes forward.
+    fn judge_strike(&mut self, overlay: &mut Overlay) {
+        let (Some(Aim::Strike(_)), Some(session), Some(table), Some(p)) =
+            (self.state.aim, &self.session, &self.table, self.pointer)
+        else {
+            return;
+        };
+        let Some([x, y]) = table.camera.pick(self.uv(p), table.world.heights()) else {
+            return;
+        };
+        let cell = y * session.world.map().width + x;
+        let aimed = session.territory().owner[cell as usize];
+        for marker in &mut overlay.markers {
+            if aimed != 0 && marker.nation == aimed {
+                marker.quiet = false;
+            }
+        }
+    }
+
     /// While a building is in hand everything of another kind stands back,
     /// and the ground says where it would count.
     fn judge_site(&mut self, overlay: &mut Overlay) {
@@ -586,10 +630,34 @@ impl Shell {
     fn overlay(&self) -> Overlay {
         match (&self.session, self.state.screen) {
             (Some(session), Screen::Match | Screen::Ground | Screen::Report) => {
-                adapter::overlay(session, self.state.selection, self.state.time)
+                let mut overlay = adapter::overlay(session, self.state.selection, self.state.time);
+                let picked = self.picked();
+                for marker in &mut overlay.markers {
+                    marker.selected |=
+                        matches!(marker.kind, MarkerKind::Tank | MarkerKind::Warship)
+                            && picked.contains(&marker.unit);
+                }
+                overlay.patches = self.cluster_ground(session);
+                overlay
             }
             _ => Overlay::default(),
         }
+    }
+
+    /// Painted ground under the clusters being looked at, and no others.
+    fn cluster_ground(&self, session: &Session) -> Vec<Patch> {
+        let world = &session.world;
+        let at = |cell| adapter::cell_position(world, cell);
+        let picked = match self.state.selection {
+            Selection::Building(id) => world.building(id).map(|b| (b.kind, at(b.cell))),
+            _ => None,
+        };
+        let pointed = self
+            .pointer
+            .filter(|&p| self.open_map(p))
+            .and_then(|p| self.sight()?.cell(p))
+            .map(at);
+        ground::clusters(world, |g| g.looked_at(picked, pointed))
     }
 
     /// Record the map's frame, if there is a map.
@@ -601,6 +669,7 @@ impl Shell {
     ) {
         let mut overlay = self.overlay();
         self.judge_site(&mut overlay);
+        self.judge_strike(&mut overlay);
         let scale = self.scale();
         let time = self.state.time;
         if let Some(table) = &mut self.table {
@@ -634,6 +703,9 @@ impl Shell {
     // ---- Input, all in interface units. ----
 
     pub fn pointer_moved(&mut self, at: [f32; 2]) {
+        // From the window's units to the interface's.
+        let factor = self.interface_factor();
+        let at = at.map(|v| v / factor);
         self.pointer = Some(at);
         if let Some(gesture) = self.router.motion(at) {
             self.gesture(gesture, false);
@@ -646,14 +718,31 @@ impl Shell {
 
     pub fn press(&mut self) {
         let Some(at) = self.pointer else { return };
+        self.state.setup.typing_seed = false;
+        // A unit of ours under a name plate is still ours to take hold of.
+        let unit = self.grabbable(at);
+        let bare: Vec<Hit>;
+        let hits = if unit.is_some() {
+            bare = self
+                .hits
+                .iter()
+                .filter(|h| !hand::is_plate(h))
+                .cloned()
+                .collect();
+            &bare
+        } else {
+            &self.hits
+        };
         let surface = Surface {
-            hits: &self.hits,
+            hits,
             blockers: &self.blockers,
             map: self.surface_takes_map(),
         };
-        self.state.setup.typing_seed = false;
         if let Some(gesture) = self.router.press(at, &surface) {
             self.gesture(gesture, false);
+        }
+        if let Some(unit) = unit {
+            self.router.grab(unit);
         }
     }
 
@@ -673,7 +762,178 @@ impl Shell {
     }
 
     pub fn focus_lost(&mut self) {
+        self.put_down();
+    }
+
+    /// Let go of any press, and of a unit being dragged.
+    fn put_down(&mut self) {
         self.router.cancel();
+        self.state.hand.drag = None;
+    }
+
+    /// Whether the map, not a panel, lies at `at`.
+    fn open_map(&self, at: [f32; 2]) -> bool {
+        self.surface_takes_map() && hand::open_map(&self.hits, &self.blockers, at)
+    }
+
+    fn sight(&self) -> Option<Sight<'_>> {
+        let table = self.table.as_ref()?;
+        Some(Sight {
+            session: self.session.as_ref()?,
+            camera: &table.camera,
+            heights: table.world.heights(),
+            spots: table.world.unit_spots(),
+            scale: self.ui_scale(),
+            size: self.ui_size(),
+        })
+    }
+
+    /// The units in hand.
+    fn picked(&self) -> Vec<u32> {
+        self.session.as_ref().map_or_else(Vec::new, |s| {
+            self.state.hand.picked(&s.world, self.state.selection)
+        })
+    }
+
+    /// Our unit that a press at `at` would take hold of: one in hand if any
+    /// is there.
+    fn grabbable(&self, at: [f32; 2]) -> Option<u32> {
+        if self.state.screen != Screen::Match
+            || self.state.menu
+            || self.state.confirm.is_some()
+            || self.state.aim.is_some()
+            || !self.open_map(at)
+        {
+            return None;
+        }
+        let under = self.sight()?.own_units(at);
+        let picked = self.picked();
+        under
+            .iter()
+            .find(|u| picked.contains(&u.1))
+            .or_else(|| under.first())
+            .map(|u| u.1)
+    }
+
+    /// Send what is in hand to whatever lies at `at`.
+    fn send_to(&mut self, at: [f32; 2]) {
+        let picked = self.picked();
+        let Some(&leader) = picked.first() else {
+            return;
+        };
+        if let Some(target) = self.sight().and_then(|s| s.target(at, leader)) {
+            self.send(&picked, target);
+        }
+    }
+
+    /// Send these units to `target`, asking once if it means war.
+    fn send(&mut self, ids: &[u32], target: Target) {
+        let Some(session) = &self.session else { return };
+        let world = &session.world;
+        let mut commands = match hand::orders(world, ids, target) {
+            Ok(commands) => commands,
+            Err(why) => return self.toast(why),
+        };
+        let asks = commands.iter().position(|command| {
+            hand::war_with(world, command, target.cell).is_some()
+                || world.would_betray(PLAYER, command).is_some()
+        });
+        self.sound.touch(Touch::Key);
+        if let Some(i) = asks {
+            let asked = commands.remove(i);
+            self.act(Action::Order(asked));
+            if self.state.confirm.is_some() {
+                self.state.hand.held = commands;
+                return;
+            }
+        }
+        for command in commands {
+            self.give(command);
+        }
+    }
+
+    /// The right button: it sends what is in hand, puts down an aim or a
+    /// drag, or with nothing of ours picked up closes the open file.
+    pub fn right_click(&mut self) {
+        if self.state.hand.drag.is_some() {
+            return self.put_down();
+        }
+        if self.state.aim.is_some() {
+            self.state.aim = None;
+            return;
+        }
+        if self.state.screen != Screen::Match || self.state.menu || self.state.confirm.is_some() {
+            return;
+        }
+        let Some(at) = self.pointer else { return };
+        if self.picked().is_empty() {
+            self.state.selection = Selection::None;
+        } else if self.open_map(at) {
+            self.send_to(at);
+        }
+    }
+
+    /// What the mouse pointer should look like where it is.
+    pub fn cursor(&self) -> Pointer {
+        let state = &self.state;
+        let carrying = state.hand.drag.is_some();
+        let marching = matches!(state.aim, Some(Aim::March(_)));
+        if state.screen != Screen::Match
+            || state.menu
+            || state.confirm.is_some()
+            || (state.aim.is_some() && !marching)
+        {
+            return Pointer::Arrow;
+        }
+        let (Some(at), Some(sight)) = (self.pointer, self.sight()) else {
+            return Pointer::Arrow;
+        };
+        if !self.open_map(at) {
+            return if carrying {
+                Pointer::Barred
+            } else {
+                Pointer::Arrow
+            };
+        }
+        let picked = self.picked();
+        if !carrying && !marching {
+            let ours = !sight.own_units(at).is_empty()
+                || picked.is_empty()
+                    && matches!(
+                        sight.piece(at, Selection::None),
+                        Some(Selection::Building(_) | Selection::Boat(_))
+                    );
+            if ours {
+                return Pointer::Select;
+            }
+        }
+        let Some(&leader) = picked.first() else {
+            return Pointer::Arrow;
+        };
+        match sight.target(at, leader) {
+            Some(t) if hand::orders(&sight.session.world, &picked, t).is_ok() => {
+                if carrying {
+                    Pointer::Carry
+                } else {
+                    Pointer::Send
+                }
+            }
+            _ => Pointer::Barred,
+        }
+    }
+
+    /// Add one of our units to those in hand, or take it out.
+    fn toggle_unit(&mut self, id: u32) {
+        let mut picked = self.picked();
+        match picked.iter().position(|&p| p == id) {
+            Some(i) => {
+                picked.remove(i);
+            }
+            None => picked.push(id),
+        }
+        self.state.selection = self.state.hand.take(&picked);
+        self.state.aim = None;
+        self.sound.touch(Touch::Paper);
     }
 
     fn toast(&mut self, message: impl Into<String>) {
@@ -687,6 +947,7 @@ impl Shell {
 
     fn gesture(&mut self, gesture: Gesture, shift: bool) {
         match gesture {
+            Gesture::Click(Action::GotoUnit(id)) if shift => self.toggle_unit(id),
             Gesture::Click(action) => self.act(action),
             Gesture::Refused(why) => self.toast(why),
             Gesture::MapClick(at) => self.map_click(at, shift),
@@ -697,6 +958,22 @@ impl Shell {
                 }
             }
             Gesture::Slide { action, track, at } => self.slide(action, track, at),
+            Gesture::Carry(id) => {
+                if !self.picked().contains(&id) {
+                    self.state.selection = self.state.hand.take(&[id]);
+                    self.sound.touch(Touch::Paper);
+                }
+                self.state.hand.drag = Some(id);
+            }
+            Gesture::Drop(id, at) => {
+                if self.state.hand.drag.take().is_none() {
+                    return;
+                }
+                let back = self.sight().is_some_and(|s| s.on_unit(at, id));
+                if !back && self.open_map(at) {
+                    self.send_to(at);
+                }
+            }
         }
     }
 
@@ -810,6 +1087,7 @@ impl Shell {
             | Action::GotoCell(_)
             | Action::NextDanger
             | Action::GotoUnit(_)
+            | Action::AllTanks
             | Action::ClosePanel => {
                 self.sound.touch(Touch::Paper);
             }
@@ -877,7 +1155,18 @@ impl Shell {
                     .and_then(|s| s.world.would_betray(PLAYER, &command));
                 // A tank sent into a neighbour's land takes us to war.
                 let war = self.session.as_ref().and_then(|s| match command {
-                    Command::MoveUnit { id, cell } => s.world.would_start_war(PLAYER, id, cell),
+                    Command::MoveUnit { .. } => hand::war_with(&s.world, &command, 0),
+                    Command::ChaseUnit { target, .. } => {
+                        let prey = s.world.unit(target)?.position;
+                        let cell = prey[1] as u32 * s.world.map().width + prey[0] as u32;
+                        hand::war_with(&s.world, &command, cell)
+                    }
+                    // Seizing is an act of war too.
+                    Command::Seize { cell } if check(&s.world, PLAYER, &command).is_ok() => {
+                        let them = s.world.owner()[cell as usize];
+                        (!s.world.at_war(PLAYER, them) && !s.world.allied(PLAYER, them))
+                            .then_some(them)
+                    }
                     _ => None,
                 });
                 match (ally, war) {
@@ -900,10 +1189,14 @@ impl Shell {
             }
             Action::Answer(yes) => {
                 let asked = self.state.confirm.take();
+                let held = std::mem::take(&mut self.state.hand.held);
                 if yes {
                     match asked {
                         Some(Confirm::Betray(command, _) | Confirm::War(command, _)) => {
                             self.give(command);
+                            for command in held {
+                                self.give(command);
+                            }
                         }
                         Some(Confirm::Mirv(cell)) => self.give(Command::Strike {
                             kind: StrikeKind::Mirv,
@@ -951,7 +1244,14 @@ impl Shell {
                     .map(|u| u.position);
                 if let (Some(at), Some(table)) = (at, &mut self.table) {
                     table.camera.look_at(at);
-                    self.state.selection = Selection::Unit(id);
+                    self.state.selection = self.state.hand.take(&[id]);
+                    self.state.aim = None;
+                }
+            }
+            Action::AllTanks => {
+                let tanks = self.state.hand.tanks();
+                if !tanks.is_empty() {
+                    self.state.selection = self.state.hand.take(&tanks);
                     self.state.aim = None;
                 }
             }
@@ -960,7 +1260,7 @@ impl Shell {
                     self.speed_before_menu = s.clock.speed;
                     s.clock.set_speed(0);
                     self.state.menu = true;
-                    self.router.cancel();
+                    self.put_down();
                 }
             }
             Action::Resume => {
@@ -1003,6 +1303,7 @@ impl Shell {
                 self.state.notes.current = None;
             }
             Action::Volume(channel, by) => self.state.volumes.nudge(channel, by),
+            Action::InterfaceSize(size) => self.state.interface = size,
             Action::Mute => self.state.volumes.muted = !self.state.volumes.muted,
             Action::Lever | Action::Chart | Action::Scrub => {}
         }
@@ -1108,7 +1409,9 @@ impl Shell {
     fn escape(&mut self) {
         match self.state.screen {
             Screen::Match => {
-                if self.state.confirm.is_some() {
+                if self.state.hand.drag.is_some() {
+                    self.put_down();
+                } else if self.state.confirm.is_some() {
                     self.act(Action::Answer(false));
                 } else if self.state.menu {
                     self.act(Action::Resume);
@@ -1149,6 +1452,17 @@ impl Shell {
         }
         let order = |wanted: fn(&C) -> bool| move |a| matches!(a, Action::Order(c) if wanted(&c));
         match key {
+            K::Tab => {
+                let roster = self.state.hand.roster();
+                let held = self.picked().first().copied();
+                let after = held
+                    .and_then(|id| roster.iter().position(|&r| r == id))
+                    .map_or(0, |i| i + 1);
+                if let Some(&next) = roster.get(after % roster.len().max(1)) {
+                    self.act(Action::GotoUnit(next));
+                }
+            }
+            K::KeyE => self.act(Action::AllTanks),
             K::Space => {
                 if let Some(s) = &mut self.session {
                     s.clock.toggle_pause();
@@ -1180,6 +1494,7 @@ impl Shell {
                 matches!(c, C::Embargo { .. } | C::LiftEmbargo { .. })
             })),
             K::KeyU => self.trigger(order(|c| matches!(c, C::Upgrade { .. }))),
+            K::KeyV => self.trigger(order(|c| matches!(c, C::Seize { .. }))),
             K::Delete => self.trigger(order(|c| matches!(c, C::Demolish { .. }))),
             K::KeyY => self.trigger(order(|c| matches!(c, C::BuyUnit { .. }))),
             K::KeyG => self.trigger(|a| matches!(a, Action::Aim(Aim::March(_)))),
@@ -1245,7 +1560,18 @@ impl Shell {
                             Err(e) => return self.toast(e.to_string()),
                         },
                         Aim::Strike(kind) => Command::Strike { kind, cell },
-                        Aim::March(id) => Command::MoveUnit { id, cell },
+                        // MARCH was pressed; this is the destination.
+                        Aim::March(id) => {
+                            let mut picked = self.picked();
+                            if !picked.contains(&id) {
+                                picked = vec![id];
+                            }
+                            let to = self.sight().and_then(|s| s.target(at, id));
+                            if !shift {
+                                self.state.aim = None;
+                            }
+                            return self.send(&picked, to.unwrap_or(Target { cell, foe: None }));
+                        }
                     };
                     if let Err(e) = check(world, PLAYER, &command) {
                         return self.toast(e.to_string());
@@ -1255,68 +1581,34 @@ impl Shell {
                     }
                     return self.act(Action::Order(command));
                 }
-                // Signs shrink to dots or drop out when zoomed away, so a
-                // piece answers first to its own ground, and to the sign
-                // above it only close in, where every sign is shown.
-                let lift = if table.camera.zoom_level() < 0.45 {
-                    34.
-                } else {
-                    0.
-                };
-                let ground = picked.map(|[x, y]| [x as f32 + 0.5, y as f32 + 0.5]);
-                let reach = |at_cell: [f32; 2]| {
-                    let cells = ground.map(|g| (g[0] - at_cell[0]).hypot(g[1] - at_cell[1]));
-                    let sign = near(at_cell, lift, 18.);
-                    match cells {
-                        Some(d) if d <= 2.5 => Some(sign.map_or(d, |s| s.min(d))),
-                        _ => sign,
-                    }
-                };
-                // Models are large and stand over everything, so they are
-                // picked first.
-                let unit = world.units().iter().filter_map(|u| {
-                    let d = near(self.unit_spot(u.id)?, 14., 26.)?;
-                    Some((d - 100., Selection::Unit(u.id)))
-                });
-                let boat = world
-                    .boats()
-                    .iter()
-                    .filter_map(|b| Some((reach(b.position)?, Selection::Boat(b.id))));
-                let building = world.buildings().iter().filter_map(|b| {
-                    let pos = adapter::cell_position(world, b.cell);
-                    Some((reach(pos)?, Selection::Building(b.id)))
-                });
-                let piece = unit
-                    .chain(boat)
-                    .chain(building)
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .map(|p| p.1);
-                // With one of our units picked out, a click on open or enemy
-                // ground is an order for it.
-                if let Selection::Unit(id) = self.state.selection
-                    && !matches!(piece, Some(Selection::Unit(_) | Selection::Boat(_)))
-                    && let Some(cell) = cell
-                    && world
-                        .unit(id)
-                        .is_some_and(|u| ui::orders_unit(world, u, cell))
-                {
-                    let command = Command::MoveUnit { id, cell };
-                    if let Err(e) = check(world, PLAYER, &command) {
-                        return self.toast(e.to_string());
-                    }
-                    return self.act(Action::Order(command));
-                }
                 let before = self.state.selection;
-                self.state.selection = piece.unwrap_or_else(|| {
+                if shift {
+                    // Adding to what is in hand; anything else leaves it be.
+                    let under = self.sight().map_or_else(Vec::new, |s| s.own_units(at));
+                    let picked = self.picked();
+                    let next = under
+                        .iter()
+                        .find(|u| !picked.contains(&u.1))
+                        .or_else(|| under.first());
+                    if let Some(&(_, id)) = next {
+                        self.toggle_unit(id);
+                    }
+                    return;
+                }
+                let piece = self.sight().and_then(|s| s.piece(at, before));
+                let selection = piece.unwrap_or_else(|| {
                     let Some(cell) = cell else {
                         return Selection::None;
                     };
-                    let i = cell as usize;
-                    match world.owner()[i] {
+                    match world.owner()[cell as usize] {
                         0 => Selection::Ground(cell),
                         id => Selection::Nation(id, cell),
                     }
                 });
+                self.state.selection = match selection {
+                    Selection::Unit(id) => self.state.hand.take(&[id]),
+                    other => other,
+                };
                 if self.state.selection != before {
                     self.sound.touch(Touch::Paper);
                 }

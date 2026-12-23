@@ -1,13 +1,16 @@
 //! Defending, choosing targets, running attacks and setting the slider.
 
+use super::profile::Skill;
+use crate::Pocket;
 use crate::balance::{
-    COMEBACK_BONUS, COMEBACK_FROM, COMEBACK_FULL, MIN_FRONT_WEIGHT, OUTPOST_ODDS, STALL_RATIO,
-    SURROUND_BONUS, TICKS_PER_SECOND,
+    COMEBACK_BONUS, COMEBACK_FROM, COMEBACK_FULL, MIN_FRONT_WEIGHT, STALL_RATIO, SURROUND_BONUS,
+    TICKS_PER_SECOND, outpost_hold, outpost_odds,
 };
 use crate::command::Command;
 use crate::state::{NationId, Target, World};
 use crate::systems::buildings::BuildingKind;
 use crate::systems::queries::Verdict;
+use crate::systems::strikes::StrikeKind;
 
 use super::board::Board;
 use super::profile::Personality;
@@ -17,6 +20,8 @@ const SECOND: u64 = TICKS_PER_SECOND as u64;
 /// Commitment kept at peace.
 const PEACE_COMMIT: u8 = 55;
 /// Commitment of a nation that is giving ground.
+/// Cells a pocket must have to be worth going to war for.
+const SEIZE_WORTH: u32 = 60;
 const HOPELESS_COMMIT: f32 = 60.0;
 /// Seconds over which the appetite for war returns after the opening.
 const RAMP: f32 = 300.0;
@@ -24,6 +29,10 @@ const RAMP: f32 = 300.0;
 const CROWDS_UNTIL: f32 = 780.0;
 /// Ticks a war must have run before a third party joins it.
 const JOIN_AFTER: u64 = 30 * SECOND;
+/// The least between two wars on one nation, where the level limits it.
+const SPACING: u64 = 50 * TICKS_PER_SECOND as u64;
+/// Seconds after which the closing stage lifts that limit.
+const PILING_UNTIL: f32 = 1080.0;
 /// Wars a nation of full appetite starts a minute, before lateness.
 const WARS_PER_MINUTE: f32 = 1.3;
 
@@ -102,7 +111,9 @@ pub(super) fn defend(ctx: &mut Ctx, me: &mut Mind) -> Option<Threat> {
         }
     };
     for attack in world.attacks() {
-        if attack.target != Target::Nation(me.id) || tick < attack.started + me.skill.reaction {
+        if attack.target != Target::Nation(me.id)
+            || !me.perceives(attack.attacker, attack.started, tick)
+        {
             continue;
         }
         let edges = world.border_length(me.id, attack.attacker) as f32;
@@ -114,7 +125,7 @@ pub(super) fn defend(ctx: &mut Ctx, me: &mut Mind) -> Option<Threat> {
         );
     }
     for landing in world.landings() {
-        if landing.target == Some(me.id) && tick >= landing.landed + me.skill.reaction {
+        if landing.target == Some(me.id) && me.perceives(landing.nation, landing.landed, tick) {
             note(
                 landing.nation,
                 landing.troops,
@@ -205,6 +216,20 @@ pub(super) fn defend(ctx: &mut Ctx, me: &mut Mind) -> Option<Threat> {
     Some(threat)
 }
 
+/// Whether it has a missile ready to send ahead of an attack.
+fn armed(world: &World, me: &Mind) -> bool {
+    me.skill.strikes && {
+        let quote = world.strike_quote(me.id, StrikeKind::Missile, None);
+        quote.ready > 0 && world.nation(me.id).is_some_and(|n| n.gold >= quote.price)
+    }
+}
+
+/// What posts that slow an advance by `hold` take off the attacker's odds,
+/// going by the table of levels.
+fn odds_off(hold: f32) -> f32 {
+    outpost_odds(1) + (hold - outpost_hold(1))
+}
+
 /// Runs the attacks under way, starts new ones and sets the slider.
 pub(super) fn campaign(ctx: &mut Ctx, me: &mut Mind, threat: Option<Threat>) {
     let world = ctx.world;
@@ -243,10 +268,9 @@ pub(super) fn campaign(ctx: &mut Ctx, me: &mut Mind, threat: Option<Threat>) {
         // An outpost over the line with odds that would otherwise win is a
         // problem with answers, not a lost war.
         let post = report.is_some_and(|r| {
-            r.ratio < STALL_RATIO * OUTPOST_ODDS
-                && r.modifiers
-                    .iter()
-                    .any(|m| m.name == "Outpost" && m.share > 0.2)
+            r.modifiers.iter().any(|m| {
+                m.name == "Outpost" && m.share > 0.2 && r.ratio < STALL_RATIO * odds_off(m.value)
+            })
         });
         if post {
             walled = Some(t);
@@ -330,8 +354,12 @@ pub(super) fn campaign(ctx: &mut Ctx, me: &mut Mind, threat: Option<Threat>) {
             _ => PEACE_COMMIT,
         };
     }
-    if nation.commitment.abs_diff(commit) >= 3 {
-        ctx.order(me.id, Command::SetCommitment(commit));
+    let change = nation.commitment.abs_diff(commit);
+    if change >= 3
+        && me.slider_due(tick, change)
+        && ctx.order(me.id, Command::SetCommitment(commit))
+    {
+        me.last_slider = tick;
     }
 }
 
@@ -387,7 +415,7 @@ pub(super) fn urge(ctx: &Ctx, me: &Mind, boxed: bool) -> f32 {
 
 /// What the ground and the tanks on it do to an attack, from the
 /// simulation's own account of the front: a factor on the odds.
-fn footing(world: &World, me: NationId, target: NationId) -> f32 {
+fn footing(world: &World, me: NationId, target: NationId, softens: bool) -> f32 {
     let Some(report) = world.front_report(me, target) else {
         return 1.0;
     };
@@ -404,7 +432,9 @@ fn footing(world: &World, me: NationId, target: NationId) -> f32 {
         .modifiers
         .iter()
         .find(|m| m.name == "Outpost")
-        .map_or(0.0, |m| (OUTPOST_ODDS - 1.0) * m.share);
+        .map_or(0.0, |m| (odds_off(m.value) - 1.0) * m.share)
+        // Missiles to hand knock posts down before the troops arrive.
+        * if softens { 0.4 } else { 1.0 };
     let held = (0.15 * part("Homeland")).max(post);
     let attack = (1.0 + 0.5 * part("Tank spearhead")) * (1.0 + part("Momentum"));
     attack / ((1.0 + held) * (1.0 + 0.5 * part("Tank guard")))
@@ -413,8 +443,29 @@ fn footing(world: &World, me: NationId, target: NationId) -> f32 {
 /// Whether enough are already on `t`: two nations fighting one is plenty
 /// until late in the match, nobody joins a war only just begun, and early on
 /// it is one at a time.
-pub(super) fn crowded(world: &World, board: &Board, t: NationId, wronged: bool) -> bool {
+///
+/// A level with a limit of its own holds to it until the closing stage, and
+/// lets a while pass between one war on a nation and the next.
+pub(super) fn crowded(
+    world: &World,
+    board: &Board,
+    skill: &Skill,
+    warred: &[u64],
+    t: NationId,
+    wronged: bool,
+) -> bool {
     let attackers = board.get(t).attacked_by.count_ones();
+    if let Some(most) = skill.max_attackers {
+        let lately = |since: u64| world.tick() < since + SPACING;
+        let since = warred[usize::from(t)];
+        return board.seconds < PILING_UNTIL
+            && (attackers >= most
+                || since > 0 && lately(since)
+                || world
+                    .attacks()
+                    .iter()
+                    .any(|a| a.target == Target::Nation(t) && lately(a.started)));
+    }
     if board.seconds >= CROWDS_UNTIL || attackers == 0 {
         return false;
     }
@@ -422,6 +473,66 @@ pub(super) fn crowded(world: &World, board: &Board, t: NationId, wronged: bool) 
         a.target == Target::Nation(t) && world.tick().saturating_sub(a.started) < JOIN_AFTER
     });
     attackers >= 2 || !wronged && (fresh || board.seconds < 420.0)
+}
+
+/// Takes a neighbour's pocket when it is worth the war it starts.
+pub(super) fn seize(ctx: &mut Ctx, me: &mut Mind, threat: Option<Threat>) {
+    let world = ctx.world;
+    let tick = world.tick();
+    if threat.is_some()
+        || tick < me.next_seize
+        || ctx.board.seconds < 90.0
+        || world.seizures().iter().any(|s| s.attacker == me.id)
+    {
+        return;
+    }
+    let Some(nation) = world.nation(me.id) else {
+        return;
+    };
+    // The early calm holds for this as for any war.
+    let eager = appetite(ctx, me, false) >= 0.25;
+    let mut best: Option<(u32, Pocket)> = None;
+    for &p in ctx.pockets {
+        let o = usize::from(p.owner);
+        let size = p.cells.min(p.open);
+        if p.owner == me.id
+            || !p.touches(me.id)
+            || size < SEIZE_WORTH
+            || best.is_some_and(|b| b.0 >= size)
+            || tick < ctx.nibbled[o]
+            || me.shun[o] > tick
+            || !eager && me.grudge[o] < 0.25
+            || world.allied(me.id, p.owner)
+            || world.is_attacking(me.id, Target::Nation(p.owner))
+            || me.skill.max_attackers.is_some()
+                && crowded(world, ctx.board, &me.skill, ctx.warred, p.owner, false)
+        {
+            continue;
+        }
+        let theirs = ctx.board.get(p.owner);
+        // Not worth waking someone much stronger with time to answer.
+        if !theirs.alive
+            || theirs.attacked_by == 0
+                && ctx.guess(me, p.owner, theirs.troops) > nation.troops * 1.5
+        {
+            continue;
+        }
+        if world
+            .seize_estimate(me.id, p.cell)
+            .is_some_and(|e| e.troops < nation.troops * 0.1)
+        {
+            best = Some((size, p));
+        }
+    }
+    let Some((_, pocket)) = best else {
+        return;
+    };
+    if ctx.order(me.id, Command::Seize { cell: pocket.cell }) {
+        // A person's attention goes to such things now and then.
+        let pause = me.skill.attention.map_or(60, |a| a.seize_every);
+        me.next_seize = tick + (pause as f32 * SECOND as f32 / me.traits.aggression) as u64;
+        ctx.nibbled[usize::from(pocket.owner)] = tick + 90 * SECOND;
+    }
 }
 
 /// Picks a new target, if any is worth it, and opens the war.
@@ -511,7 +622,15 @@ fn open(ctx: &mut Ctx, me: &mut Mind, running: usize) -> Option<u8> {
         } else {
             danger[0].0
         };
+        // One already fighting off an invader is left to it, where the level
+        // holds back from piling on.
+        let piling = me.skill.max_attackers.is_some()
+            && ctx.board.seconds < PILING_UNTIL
+            && theirs.attacked_by != 0;
         let mut chance = urge * if tempting { 2.0 } else { 1.0 };
+        if piling && !gang {
+            chance *= 0.2;
+        }
         if watcher > nation.troops * 1.1 && !gang {
             chance *= 0.35;
         }
@@ -528,7 +647,7 @@ fn open(ctx: &mut Ctx, me: &mut Mind, running: usize) -> Option<u8> {
             continue;
         }
         // No piling on while the match is young.
-        if !gang && crowded(world, ctx.board, t, retaliation) {
+        if !gang && crowded(world, ctx.board, &me.skill, ctx.warred, t, retaliation) {
             continue;
         }
         let need = if gang && theirs.attacked_by != 0 {
@@ -557,7 +676,7 @@ fn open(ctx: &mut Ctx, me: &mut Mind, running: usize) -> Option<u8> {
         if odds(ctx, me, t, highest) * 1.5 < need {
             continue;
         }
-        let need = need / footing(world, me.id, t).max(0.3);
+        let need = need / footing(world, me.id, t, armed(world, me)).max(0.3);
         let mut ratio = odds(ctx, me, t, commit);
         while ratio < need * 1.15 && commit < highest {
             commit = (commit + 10).min(highest);
@@ -572,7 +691,9 @@ fn open(ctx: &mut Ctx, me: &mut Mind, running: usize) -> Option<u8> {
         // A long front is a fast one.
         score *= 0.6 + (n.border as f32 / 120.0).min(1.0);
         let fill = theirs.troops / theirs.max_troops.max(1.0);
-        if theirs.attacked_by != 0 {
+        if piling && !gang {
+            score *= 0.4;
+        } else if theirs.attacked_by != 0 {
             score *= 1.0 + 0.6 * me.traits.opportunism;
         }
         if me.skill.punishes && (fill < 0.35 || theirs.attacking != 0) {
@@ -601,8 +722,11 @@ fn open(ctx: &mut Ctx, me: &mut Mind, running: usize) -> Option<u8> {
     if !ctx.order(me.id, Command::Attack { target }) {
         return None;
     }
-    // The guns open the front.
+    // The guns open the front, and a post in the way goes first.
     me.next_strike = 0;
+    if me.skill.strikes {
+        super::strategic::break_outpost(ctx, me, target);
+    }
     me.last_progress = me.last_progress.max(tick.saturating_sub(60 * SECOND));
     let theirs = ctx.board.get(target);
     let name = world.nation(target)?.name;

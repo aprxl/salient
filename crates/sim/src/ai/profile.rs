@@ -3,12 +3,76 @@
 use crate::rng::Rng;
 
 /// How well an opponent plays. It never changes what it owns or earns.
+///
+/// Easy and Normal have a person's attention: they notice things late, see to
+/// a few matters at a time and give a limited number of orders a minute. Hard
+/// and Brutal see to everything at once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Difficulty {
     Easy,
     #[default]
     Normal,
     Hard,
+    Brutal,
+}
+
+/// What one mind can see to. Orders, prices and income are the same for all.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Attention {
+    /// Matters a thought sees to beyond the most pressing one.
+    pub matters: usize,
+    /// Orders a minute, over time.
+    pub per_minute: f32,
+    /// ...and once the match is in its closing stage.
+    pub late: f32,
+    /// How many it can give at once after a quiet spell...
+    pub burst: f32,
+    /// ...and as many again that only an invasion may draw on.
+    pub reserve: f32,
+    /// Ticks before an invasion is noticed, at least and at most.
+    pub notice: [u32; 2],
+    /// Ticks more for a landing, or when already busy.
+    pub later: u32,
+    /// Ticks between two looks at its tanks and ships.
+    pub unit_every: u64,
+    /// Ticks between two changes of the slider, short of a great one.
+    pub slider_every: u64,
+    /// Seconds between two pockets seized.
+    pub seize_every: u64,
+}
+
+impl Attention {
+    /// The most orders any minute can hold, the closing stage included.
+    #[cfg(test)]
+    pub(super) const fn cap(&self) -> f32 {
+        self.late + self.burst + self.reserve
+    }
+
+    pub(super) const NORMAL: Self = Self {
+        matters: 2,
+        per_minute: 17.0,
+        late: 26.0,
+        burst: 5.0,
+        reserve: 3.0,
+        notice: [40, 80],
+        later: 40,
+        unit_every: 100,
+        slider_every: 60,
+        seize_every: 150,
+    };
+
+    pub(super) const EASY: Self = Self {
+        matters: 1,
+        per_minute: 11.0,
+        late: 20.0,
+        burst: 3.0,
+        reserve: 2.0,
+        notice: [80, 140],
+        later: 60,
+        unit_every: 200,
+        slider_every: 100,
+        seize_every: 300,
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +181,11 @@ pub(super) struct Skill {
     pub reserve: f32,
     /// Silos it cares to build.
     pub silos: u16,
+    /// `None` sees to everything, at once.
+    pub attention: Option<Attention>,
+    /// Attackers one victim may have at once, short of the closing stage.
+    /// `None` leaves it to the looser rule of the opening.
+    pub max_attackers: Option<u32>,
 }
 
 impl Skill {
@@ -127,6 +196,13 @@ impl Skill {
         self.coalition = true;
         self.fronts = self.fronts.max(2);
         self.max_commit = self.max_commit.max(85);
+        // With the match nearly decided there is less to distract anyone,
+        // and every mind is on finishing it.
+        if let Some(a) = &mut self.attention {
+            a.per_minute = a.per_minute.max(a.late);
+            self.vigour = self.vigour.max(0.85);
+            self.need = self.need.min(1.45);
+        }
     }
 
     pub fn new(difficulty: Difficulty) -> Self {
@@ -150,8 +226,21 @@ impl Skill {
                 strike_pause: 100,
                 reserve: 2.5,
                 silos: 1,
+                attention: Some(Attention::EASY),
+                max_attackers: Some(1),
             },
+            // The tactics of Hard, with one person's attention to spend on
+            // them.
             Difficulty::Normal => Self {
+                salvo: 1,
+                strike_pause: 25,
+                need: 1.55,
+                vigour: 0.65,
+                attention: Some(Attention::NORMAL),
+                max_attackers: Some(2),
+                ..Self::new(Difficulty::Hard)
+            },
+            Difficulty::Hard => Self {
                 interval: 24,
                 reaction: 25,
                 noise: 0.24,
@@ -170,8 +259,10 @@ impl Skill {
                 strike_pause: 12,
                 reserve: 1.2,
                 silos: 3,
+                attention: None,
+                max_attackers: None,
             },
-            Difficulty::Hard => Self {
+            Difficulty::Brutal => Self {
                 interval: 8,
                 reaction: 4,
                 noise: 0.04,
@@ -190,6 +281,8 @@ impl Skill {
                 strike_pause: 0,
                 reserve: 1.0,
                 silos: 5,
+                attention: None,
+                max_attackers: None,
             },
         }
     }

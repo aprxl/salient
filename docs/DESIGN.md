@@ -140,7 +140,7 @@ cluster: +50%, once, without stacking for more members.
 | City | Population | More population | Metropolis: +50% for nearby cities |
 | Base | Availability, replenishment | Replenishment | None |
 | Hospital | Replenishment | Replenishment | None |
-| Outpost | +defence in a radius | Not upgradable | Allows tanks |
+| Outpost | +defence in a radius | Three levels, see section 17 | Allows tanks |
 | Silo | Missiles | More range | Allows nukes and MIRVs |
 
 Every exploration building also adds a little to both income and storage, and
@@ -538,7 +538,79 @@ buildings, not to units or strikes. The interface names the discount and why.
 - When the place is off screen, a sign at that edge of the screen points to it,
   and a click goes there. The pocket map shows both.
 
-## 17. Later
+## 17. Play-test decisions, third build [April]
+
+These override earlier sections where they differ.
+
+**Opponents have a person's attention.** The trouble was never what the AI does but
+that it does it everywhere at once, at once.
+- Four levels: Easy, Normal, Hard, Brutal. Hard is the old Normal and Brutal the old
+  Hard, both unchanged. Normal is new and the default; Easy sits below it.
+- On Easy and Normal a nation attends to few things at a time. Each thought looks at the
+  most pressing matter and at most one or two others; the rest wait their turn.
+- It has a limited number of orders per minute, with a small reserve for emergencies.
+- It notices things late: an invasion after some seconds, varying, and later still when it is
+  already busy elsewhere. Several events at once are noticed one after another.
+- They do not all pile on: at most two attackers on one victim on Normal and one on Easy, new
+  wars on it at least 50 s apart, whoever it is. The runaway leader is fair game, and the
+  limit ends after 18 minutes.
+- Orders, prices and income are the same for everyone at every level.
+
+**Outposts have three levels.** An outpost is worth building up where the enemy will come.
+
+| Level | Reach (cells) | Off their odds | Time to take ground | Tank hits to destroy | Damage to tanks /s |
+|---|---|---|---|---|---|
+| 1 | 16 | 1.75 | x2.0 | 4 | 3 |
+| 2 | 18 | 2.25 | x2.5 | 6 | 5 |
+| 3 | 20 | 2.75 | x3.0 | 8 | 7 |
+
+- Where outposts overlap the best one counts; they never add up.
+- One missile or nuke that hits it destroys an outpost of any level. Softening a front with
+  strikes before invading is meant to work, and a Flak Tower is the answer to it.
+- While an upgrade is under way the outpost keeps its present level. Three outposts
+  together still allow tanks, at any level.
+
+**Land has to be held to be defended.** A far bigger army somewhere else does not
+protect an empty corner.
+- Ground is *held* within reach of something its owner has there: any working building
+  (an outpost over its own reach, others 14 cells), one of its tanks, or its homeland.
+- A connected patch of a nation's unheld ground, or a cut-off piece of land with nothing in it, is
+  a **pocket** if it is small: at most 10% of that nation's land [April].
+- A pocket falls to any neighbour that attacks it, whatever the two armies weigh: quickly,
+  for a token price, and with next to no losses on either side. Terrain still slows it.
+- Large empty regions are not pockets: there the army still counts. So a nation
+  cannot be peeled away for nothing, one strip after another.
+- **Seize** is an order of its own, for one pocket: it takes that ground and stops at its edge,
+  without opening the rest of the front. It is still an act of war, so the owner may answer. A
+  full attack on the nation takes the pockets it touches as well.
+- A nation loses at most a tenth of its land this way, to all comers together; that
+  allowance grows back over five minutes.
+- The owner keeps a pocket by building in it, parking a tank there or taking it back.
+- The map shows which ground is a pocket before the order is given, and warns us of ours.
+
+**Tanks and ships are ordered like pieces on a table.**
+- Left click only ever picks things up or opens a file. Right click sends what is picked
+  up. Dragging one of our units also sends it where it is dropped.
+- Our own units come first under the pointer. Another nation's unit is picked only
+  when nothing of ours is near. With our unit in hand, right click on an
+  enemy unit, building or ground means "go for that".
+- Our units carry the number they have in the roster, and stand out from
+  everyone else's, which are drawn smaller and quieter.
+- Several can be picked up together (shift click, or ALL TANKS on the roster).
+- An order leaves a numbered flag at its destination until the unit arrives.
+
+**The map comes first.** Every sign must earn its place at 1920x1080 and 100% scaling.
+- The interface is no longer blown up on a 1080p screen, and its size can be chosen.
+- A warning is loud when it begins, then settles: after a few seconds a board
+  becomes a small pennant with the arrow, and grows again when pointed at or when
+  the danger gets worse. Each danger is told loudly in one place, not in five.
+- Cluster names and "2/3" counts appear only for what is being placed, selected or
+  pointed at.
+- Signs, models and traders are smaller, and what does not matter at this zoom or
+  is not ours fades back. Defences (outposts, Flak Towers, silos) of a nation we
+  are fighting, or are aiming at, stay readable.
+
+## 18. Later
 
 Grease-pencil attack arrows shared with allies, river thaw cycles, sandstorms,
 saved games.

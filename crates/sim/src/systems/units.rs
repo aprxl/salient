@@ -60,6 +60,9 @@ pub struct Unit {
     pub patrol: bool,
     /// The building it came from.
     pub home: BuildingId,
+    /// The unit it is following, and whose that is.
+    pub chasing: Option<u32>,
+    pub(crate) quarry: Option<NationId>,
 }
 
 impl Unit {
@@ -69,6 +72,12 @@ impl Unit {
 }
 
 impl World {
+    /// The cell a unit is on its way to.
+    fn path_goal(&self, unit: &Unit) -> Option<u32> {
+        let end = unit.path.last().filter(|_| unit.next < unit.path.len());
+        unit.order.or_else(|| end.map(|&p| self.cell_of(p)))
+    }
+
     /// Every tank and warship.
     pub fn units(&self) -> &[Unit] {
         &self.units
@@ -150,6 +159,46 @@ impl World {
         .then_some(owner)
     }
 
+    /// The nation that ordering a chase of `target` would open a war with.
+    pub fn would_chase_start_war(&self, nation: NationId, target: u32) -> Option<NationId> {
+        let owner = self.unit(target)?.owner;
+        (owner != nation && !self.allied(nation, owner) && !self.at_war(nation, owner))
+            .then_some(owner)
+    }
+
+    pub(crate) fn check_chase(
+        &self,
+        nation: NationId,
+        id: u32,
+        target: u32,
+    ) -> Result<(), Refusal> {
+        let unit = self
+            .unit(id)
+            .filter(|u| u.owner == nation)
+            .ok_or(Refusal::NoSuchUnit)?;
+        let prey = self.unit(target).ok_or(Refusal::NoTarget)?;
+        if prey.owner == nation {
+            return Err(Refusal::OwnNation);
+        }
+        if self.allied(nation, prey.owner) {
+            return Err(Refusal::AlreadyAllied);
+        }
+        if !self.within_reach(unit, prey) {
+            return Err(Refusal::NotReachable);
+        }
+        Ok(())
+    }
+
+    /// Whether `unit` could ever get to where `prey` is.
+    fn within_reach(&self, unit: &Unit, prey: &Unit) -> bool {
+        let graph = match unit.kind {
+            UnitKind::Tank => &self.land,
+            UnitKind::Warship => &self.water,
+        };
+        unit.kind == prey.kind
+            && graph.body(self.cell_of(unit.position)) == graph.body(self.cell_of(prey.position))
+    }
+
     /// Whether a warship may be stationed on this water cell.
     pub fn near_coast(&self, cell: u32) -> bool {
         let (width, height) = (i64::from(self.map.width), i64::from(self.map.height));
@@ -225,6 +274,8 @@ pub(crate) fn buy(world: &mut World, nation: NationId, kind: UnitKind, at: Build
         objective: None,
         patrol: kind == UnitKind::Warship,
         home: at,
+        chasing: None,
+        quarry: None,
     });
     world.events.push(Event::UnitBought { id, nation, kind });
 }
@@ -242,6 +293,8 @@ pub(crate) fn order(world: &mut World, id: u32, cell: u32) {
     let unit = &mut world.units[at];
     unit.order = Some(cell);
     unit.patrol = false;
+    unit.chasing = None;
+    unit.quarry = None;
     unit.objective = against;
     // A tank sent into foreign land goes to war there.
     let Some(target) = against else {
@@ -256,6 +309,106 @@ pub(crate) fn order(world: &mut World, id: u32, cell: u32) {
             defender: target,
         });
         super::diplomacy::note_war(world, nation, target);
+    }
+}
+
+pub(crate) fn chase(world: &mut World, id: u32, target: u32) {
+    let (Some(at), Some(prey)) = (
+        world.units.iter().position(|u| u.id == id),
+        world.unit(target),
+    ) else {
+        return;
+    };
+    let (nation, enemy) = (world.units[at].owner, prey.owner);
+    let starts = !world.at_war(nation, enemy);
+    let unit = &mut world.units[at];
+    unit.chasing = Some(target);
+    unit.quarry = Some(enemy);
+    unit.patrol = false;
+    unit.objective = None;
+    unit.order = None;
+    unit.path.clear();
+    unit.next = 0;
+    if starts {
+        world.events.push(Event::WarStarted {
+            attacker: nation,
+            defender: enemy,
+        });
+    }
+    super::diplomacy::note_war(world, nation, enemy);
+    head_for(world, at);
+    // As with a move: a tank sent into foreign land opens a front there.
+    if let Some(ground) = world.units[at].objective {
+        let order = Command::Attack { target: ground };
+        if check(world, nation, &order).is_ok() {
+            world.apply(nation, order);
+        }
+    }
+}
+
+/// Points a chaser at where its prey is now, or halts it within range. The
+/// route itself is worked out with the other orders.
+fn head_for(world: &mut World, at: usize) {
+    let unit = &world.units[at];
+    let Some(prey) = unit.chasing.and_then(|id| world.unit(id)) else {
+        return;
+    };
+    let cell = world.cell_of(prey.position);
+    let goal = world.path_goal(unit);
+    let owner = world.grid.owner[cell as usize];
+    let against = (unit.kind == UnitKind::Tank
+        && owner != 0
+        && owner != unit.owner
+        && !world.allied(unit.owner, owner))
+    .then_some(owner);
+    let close = in_range(unit, prey.position);
+    let unit = &mut world.units[at];
+    unit.objective = against;
+    if close {
+        unit.order = None;
+        unit.path.clear();
+        unit.next = 0;
+    } else if goal != Some(cell) {
+        // A prey that has not stirred needs no new search.
+        unit.order = Some(cell);
+    }
+}
+
+fn in_range(unit: &Unit, at: [f32; 2]) -> bool {
+    let range = match unit.kind {
+        UnitKind::Tank => TANK_RANGE,
+        UnitKind::Warship => WARSHIP_RANGE,
+    };
+    offset(unit.position, at) <= range * CHASE_STAND
+}
+
+/// Keeps every chase going, or ends it.
+fn hunt(world: &mut World) {
+    for at in 0..world.units.len() {
+        let unit = &world.units[at];
+        let Some(target) = unit.chasing else {
+            continue;
+        };
+        let prey = world
+            .unit(target)
+            .filter(|p| !world.allied(unit.owner, p.owner) && world.within_reach(unit, p));
+        let Some(prey) = prey else {
+            let unit = &mut world.units[at];
+            unit.chasing = None;
+            unit.quarry = None;
+            unit.objective = None;
+            unit.order = None;
+            unit.path.clear();
+            unit.next = 0;
+            continue;
+        };
+        let (owner, enemy) = (unit.owner, prey.owner);
+        let close = in_range(unit, prey.position);
+        let due = (world.tick + u64::from(unit.id) * 3).is_multiple_of(CHASE_TICKS);
+        super::diplomacy::note_war(world, owner, enemy);
+        if due || close && world.units[at].moving() {
+            head_for(world, at);
+        }
     }
 }
 
@@ -395,6 +548,12 @@ fn choose(world: &World, unit: &Unit) -> Option<(Aim, [f32; 2])> {
         UnitKind::Warship => WARSHIP_RANGE,
     };
     let near = |p: [f32; 2]| offset(unit.position, p) <= range;
+    // What it was sent after comes first.
+    if let Some(prey) = unit.chasing.and_then(|id| world.unit(id))
+        && near(prey.position)
+    {
+        return Some((Aim::Unit(prey.id), prey.position));
+    }
     let enemy = |other: NationId| world.hostile(unit.owner, other);
     let closest = |a: &(Aim, [f32; 2]), b: &(Aim, [f32; 2])| {
         offset(unit.position, a.1).total_cmp(&offset(unit.position, b.1))
@@ -460,7 +619,7 @@ fn fire(world: &mut World, by: NationId, aim: Aim) {
         Aim::Outpost(id) => {
             if let Some(b) = world.buildings.iter_mut().find(|b| b.id == id) {
                 b.damage += 1;
-                if b.damage >= OUTPOST_HITS {
+                if b.damage >= outpost_hits(b.level) {
                     super::buildings::raze(world, id);
                 }
             }
@@ -494,14 +653,20 @@ fn wear_and_repair(world: &mut World) {
         let cell = world.cell_of(unit.position);
         let change = match unit.kind {
             UnitKind::Tank => {
-                let shot_at = world.buildings.iter().any(|b| {
-                    b.kind == BuildingKind::Outpost
-                        && b.active()
-                        && world.hostile(b.owner, unit.owner)
-                        && world.distance2(b.cell, cell) <= OUTPOST_GUN_RANGE.pow(2)
-                });
-                if shot_at {
-                    -OUTPOST_GUN_DAMAGE
+                // The strongest post in range fires; they do not add up.
+                let guns = world
+                    .buildings
+                    .iter()
+                    .filter(|b| {
+                        b.kind == BuildingKind::Outpost
+                            && b.active()
+                            && world.hostile(b.owner, unit.owner)
+                            && world.distance2(b.cell, cell) <= OUTPOST_GUN_RANGE.pow(2)
+                    })
+                    .map(|b| outpost_gun_damage(b.level))
+                    .fold(0.0, f32::max);
+                if guns > 0.0 {
+                    -guns
                 } else if world.grid.owner[cell as usize] == unit.owner {
                     UNIT_REPAIR
                 } else {
@@ -528,6 +693,7 @@ pub(crate) fn update(world: &mut World) {
     }
     let tick = world.tick;
     patrol(world);
+    hunt(world);
     plot(world);
     let waiting: Vec<u32> = world
         .units

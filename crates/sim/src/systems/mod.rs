@@ -6,6 +6,7 @@ pub(crate) mod combat;
 pub(crate) mod diplomacy;
 pub(crate) mod economy;
 pub(crate) mod landing;
+pub(crate) mod pockets;
 pub(crate) mod queries;
 pub(crate) mod strikes;
 pub(crate) mod territory;
@@ -41,6 +42,7 @@ impl World {
                 commitment: balance::DEFAULT_COMMITMENT,
                 land: 0,
                 peak_land: 0,
+                pocket_bled: 0.0,
                 baseline: None,
                 centre: [map.spawns[i][0] as f32, map.spawns[i][1] as f32],
                 bonuses: Bonuses::default(),
@@ -63,6 +65,7 @@ impl World {
         let land = water::Water::land(&map);
         let waste_until = vec![0; map.terrain.len()];
         let work = territory::Workspace::new(&map);
+        let size = map.terrain.len();
         let mut world = Self {
             scanner: territory::Scanner::new(&map),
             map,
@@ -97,6 +100,8 @@ impl World {
             fallen: Vec::new(),
             homeland_hold: config.homeland_hold,
             work,
+            pockets: pockets::Pockets::new(size),
+            seizures: Vec::new(),
         };
         world.grid.begin_changes();
         for id in 1..=count as NationId {
@@ -140,6 +145,7 @@ impl World {
         territory::expand(self);
         combat::resolve(self);
         landing::update(self);
+        pockets::update(self);
         territory::scan(self);
         buildings::update(self);
         economy::update(self);
@@ -187,7 +193,12 @@ impl World {
                 self.open_attack(id, Target::Waste);
                 combat::engage(self, id);
             }
-            Command::CancelAttack { target } => self.cancel(id, Target::Nation(target)),
+            Command::Seize { cell } => pockets::seize(self, id, cell),
+            Command::CancelAttack { target } => {
+                self.seizures
+                    .retain(|s| s.attacker != id || s.target != target);
+                self.cancel(id, Target::Nation(target));
+            }
             Command::CancelClearWaste => self.cancel(id, Target::Waste),
             Command::Build { kind, cell } => buildings::build(self, id, kind, cell),
             Command::Upgrade { id } => buildings::upgrade(self, id),
@@ -205,6 +216,7 @@ impl World {
             Command::RecallBoat { id } => boats::recall(self, id),
             Command::BuyUnit { kind, at } => units::buy(self, id, kind, at),
             Command::MoveUnit { id, cell } => units::order(self, id, cell),
+            Command::ChaseUnit { id, target } => units::chase(self, id, target),
             Command::Strike { kind, cell } => strikes::launch(self, id, kind, cell),
         }
     }

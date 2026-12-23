@@ -148,10 +148,8 @@ fn building_takes_time_and_prices_rise() {
     assert!(world.upgrade_cost(id).unwrap() > first_upgrade);
 
     let outpost = finished(&mut world, 1, K::Outpost, 30, 10);
-    assert_eq!(
-        check(&world, 1, &Command::Upgrade { id: outpost }),
-        Err(Refusal::NotUpgradable)
-    );
+    // Outposts have levels too.
+    assert!(world.upgrade_cost(outpost).is_some());
 
     world.step(&[(1, Command::Demolish { id })]);
     assert!(world.building(id).is_none());
@@ -277,7 +275,8 @@ fn ports_and_cities_supply_cut_off_land() {
     let mut world = coast();
     // Two detached pieces of 2 inside 1's half, one with a city.
     paint(&mut world, 2, 5, 5, 20, 20);
-    paint(&mut world, 2, 5, 35, 20, 50);
+    // Too large to be a pocket, which would fall to the attack at once.
+    paint(&mut world, 2, 5, 35, 20, 60);
     finished(&mut world, 2, K::City, 12, 12);
     set_troops(&mut world, 1, 8_000.0);
     set_troops(&mut world, 2, 8_000.0);

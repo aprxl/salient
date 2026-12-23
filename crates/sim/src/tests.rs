@@ -7,7 +7,10 @@ use crate::systems::{combat, territory};
 use crate::*;
 use crate::{BuildingKind, StrikeKind, TraderKind, UnitKind};
 
+mod chase;
 mod flak;
+mod outposts;
+mod pockets;
 mod rules16;
 mod stage2;
 mod stage3;

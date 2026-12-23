@@ -29,10 +29,11 @@ const TRADE_REPORT_TICKS: u64 = 600;
 /// Ticks between samples of the land each nation holds.
 const SAMPLE_EVERY: u64 = 50;
 
-pub const DIFFICULTIES: [(Difficulty, &str); 3] = [
+pub const DIFFICULTIES: [(Difficulty, &str); 4] = [
     (Difficulty::Easy, "Easy"),
     (Difficulty::Normal, "Normal"),
     (Difficulty::Hard, "Hard"),
+    (Difficulty::Brutal, "Brutal"),
 ];
 
 /// A detonation the map should still show.
@@ -287,8 +288,6 @@ pub struct Session {
     fronts: Vec<Front>,
     /// By attacker and defender, for the fronts in `fronts`.
     limits: Vec<((NationId, NationId), Held)>,
-    /// The painted ground of the clusters, and what it was made from.
-    painted: (u64, Vec<crate::render::Patch>),
     /// Our losses in each of the last ticks, newest last.
     fallen: std::collections::VecDeque<f32>,
 }
@@ -348,7 +347,6 @@ impl Session {
             heard: Vec::new(),
             fronts: Vec::new(),
             limits: Vec::new(),
-            painted: (0, Vec::new()),
             fallen: std::collections::VecDeque::new(),
         }
     }
@@ -371,11 +369,6 @@ impl Session {
             .iter()
             .find(|l| l.0 == (attacker, defender))
             .and_then(|l| l.1.limit)
-    }
-
-    /// The ground each completed cluster stands on.
-    pub fn painted(&self) -> &[crate::render::Patch] {
-        &self.painted.1
     }
 
     /// How `nation` would answer an alliance offered now, and why.
@@ -539,10 +532,6 @@ impl Session {
         self.absorb();
         self.follow_fronts(&field);
         self.danger.update(&self.world);
-        let signature = ground::signature(&self.world);
-        if signature != self.painted.0 {
-            self.painted = (signature, ground::clusters(&self.world));
-        }
     }
 
     /// Take in what the last step did.
@@ -822,7 +811,7 @@ mod tests {
                 setting: Setting::Taiga,
                 nations: 32,
             },
-            Difficulty::Hard,
+            Difficulty::Brutal,
         );
         println!("world {:?}", start.elapsed());
         s.order(Command::Begin).unwrap();

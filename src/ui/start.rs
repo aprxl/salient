@@ -1,7 +1,7 @@
 //! The opening order: a file on the bare table.
 
 use super::{
-    Action, SIZES, View,
+    Action, Interface, SIZES, View,
     canvas::{Align, Canvas, Rect, rgba},
     fonts::Face,
     icons,
@@ -36,6 +36,39 @@ fn clutter(c: &mut Canvas, folder: Rect) {
         c.counter(r, face, false, 90 + i as u32);
         let ink = if face[0] > 200 { INK } else { PAPER };
         icons::building(c, kind, r.centre(), 32., rgba(ink, 255));
+    }
+}
+
+/// The three interface sizes, in a row under their heading.
+pub(super) fn interface_sizes(c: &mut Canvas, r: Rect, chosen: Interface) {
+    c.stencil(
+        "INTERFACE SIZE",
+        [r.x + r.w * 0.5, r.y - 3.],
+        12.,
+        rgba(INK, 255),
+        Align::Centre,
+    );
+    let w = (r.w - 8.) / 3.;
+    for (i, (size, name)) in Interface::ALL.into_iter().enumerate() {
+        let b = Rect::new(r.x + i as f32 * (w + 4.), r.y + r.h - 22., w, 22.);
+        let over = c.place(b, Action::InterfaceSize(size), None, None);
+        let on = size == chosen;
+        c.fill(
+            b,
+            if on {
+                rgba(RED, 235)
+            } else {
+                [255, 248, 222, if over { 220 } else { 110 }]
+            },
+        );
+        c.frame(b, 1.4, rgba(INK, 210));
+        c.figure(
+            name,
+            [b.x + w * 0.5, b.y + 4.],
+            11.5,
+            if on { PAPER } else { INK },
+            Align::Centre,
+        );
     }
 }
 
@@ -141,10 +174,11 @@ pub fn draw(view: &View, c: &mut Canvas) {
     );
     y += 52.;
     label(c, "OPPOSITION", y);
+    let narrow = 3. * column / DIFFICULTIES.len() as f32;
     for (i, (level, name)) in DIFFICULTIES.into_iter().enumerate() {
         choice(
             c,
-            Rect::new(field + i as f32 * column, y, column - 12., 36.),
+            Rect::new(field + i as f32 * narrow, y, narrow - 4., 36.),
             name,
             setup.difficulty == level,
             7 + i as u32,
@@ -246,6 +280,14 @@ pub fn draw(view: &View, c: &mut Canvas) {
         -0.16,
         215,
     );
+    let sized = Rect::new(
+        6.,
+        sh - 52. - (widgets::VOLUMES_NARROW + 20.) - 60.,
+        150.,
+        52.,
+    );
+    c.paper(sized, Sheet::Plain, Edge::Cut, 106);
+    interface_sizes(c, sized.inset(8.), view.state.interface);
     let set = Rect::new(
         6.,
         sh - 52. - (widgets::VOLUMES_NARROW + 20.),

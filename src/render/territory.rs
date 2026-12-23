@@ -28,6 +28,8 @@ pub struct Front {
     pub push: [f32; 2],
     /// Taken from another nation rather than from nobody.
     pub war: bool,
+    /// Who lost the cell, 0 for nobody.
+    pub defender: u8,
 }
 
 struct Worker {
@@ -284,6 +286,7 @@ impl Territory {
                 attacker,
                 push: self.push_direction(i, before, attacker),
                 war: before != 0,
+                defender: before,
             });
         }
         for i in moved

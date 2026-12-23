@@ -12,8 +12,8 @@ use super::{
 };
 use crate::game::{PLAYER, Session, adapter::Selection};
 use salient_sim::{
-    BuildingKind, CollapseLimit, Command, FrontReport, Modifier, NationId, Refusal, StrikeKind,
-    Target, UnitKind, Verdict, Waste, World,
+    BuildingKind, CollapseLimit, Command, FrontReport, Modifier, NationId, OutpostStats, Refusal,
+    StrikeKind, Target, UnitKind, Verdict, Waste, World,
     balance::{FLAK_MISSILE, FLAK_NUKE},
     check,
 };
@@ -22,7 +22,8 @@ use salient_sim::{
 pub fn short(refusal: Refusal) -> &'static str {
     use Refusal::*;
     match refusal {
-        NoSharedBorder => "no land border",
+        NoSharedBorder | PocketOutOfReach => "no land border",
+        NotAPocket => "not cut off",
         AlreadyAttacking => "already attacking",
         NotAttacking => "not attacking",
         NoAdjacentWaste => "none adjoins",
@@ -86,6 +87,8 @@ enum Order {
         refused: Option<String>,
         action: Action,
     },
+    /// Words that belong to the button under them.
+    Words(Vec<String>),
     /// The all-in strike, behind its guard.
     Mirv {
         cell: u32,
@@ -167,6 +170,7 @@ impl Writer<'_, '_> {
                         30.
                     }
                 }
+                Order::Words(lines) => lines.len() as f32 * 13. + 2.,
                 Order::Mirv { .. } => {
                     if tight {
                         32.
@@ -206,6 +210,13 @@ impl Writer<'_, '_> {
                         action,
                     );
                     self.y += tall + if tight { 3. } else { 4. };
+                }
+                Order::Words(lines) => {
+                    self.y += 2.;
+                    for line in lines {
+                        self.c.worn(line, [self.x, self.y], 12., GREEN);
+                        self.y += 13.;
+                    }
                 }
                 Order::Mirv {
                     cell,
@@ -580,11 +591,11 @@ pub fn draw(view: &View, session: &Session, area: Rect, c: &mut Canvas) {
         w.orders.clear();
         let shown = match selection {
             Selection::None => false,
-            Selection::Nation(id, _) if id == PLAYER => own(session, &mut w),
+            Selection::Nation(id, cell) if id == PLAYER => own(session, &mut w, cell),
             Selection::Nation(id, cell) => foreign(session, &mut w, id, cell),
             Selection::Building(id) => building(session, &mut w, id),
             Selection::Boat(id) => boat(session, &mut w, id),
-            Selection::Unit(id) => unit(session, &mut w, id),
+            Selection::Unit(id) => unit(view, session, &mut w, id),
             Selection::Ground(cell) => ground(session, &mut w, cell),
         };
         if !shown || w.detail >= FOLDED || w.y + w.orders_height() + 8. <= foot {
@@ -630,13 +641,17 @@ pub fn draw(view: &View, session: &Session, area: Rect, c: &mut Canvas) {
     c.pop(false);
 }
 
-fn own(session: &Session, w: &mut Writer) -> bool {
+fn own(session: &Session, w: &mut Writer, cell: u32) -> bool {
     let world = &session.world;
     let Some(s) = world.stats(PLAYER) else {
         return false;
     };
     let name = world.nation(PLAYER).map_or("", |n| n.name);
     w.title(name, "Our own establishment", Some(PLAYER));
+    if world.pocket_at(cell).is_some_and(|p| p.owner == PLAYER) {
+        w.note(field::UNDEFENDED, RED);
+        w.y += 3.;
+    }
     w.field("Committed", brief(f64::from(s.committed)));
     w.field("Held back", brief(f64::from(s.reserve)));
     if s.at_sea >= 1. {
@@ -803,6 +818,8 @@ fn foreign(session: &Session, w: &mut Writer, id: NationId, cell: u32) -> bool {
             w.y += 3.;
         }
     }
+    // The cheap way in comes first.
+    seize(session, w, id, cell);
     let attack = Command::Attack { target: id };
     let betrayal = world.would_betray(PLAYER, &attack).is_some();
     if betrayal {
@@ -879,6 +896,48 @@ fn foreign(session: &Session, w: &mut Writer, id: NationId, cell: u32) -> bool {
     }
     w.strikes(session, cell);
     true
+}
+
+/// The order for one undefended pocket of theirs, when the file was opened
+/// on one: what it is, and what taking it would cost.
+fn seize(session: &Session, w: &mut Writer, id: NationId, cell: u32) {
+    let world = &session.world;
+    let Some(pocket) = world.pocket_at(cell).filter(|p| p.owner == id) else {
+        return;
+    };
+    let command = Command::Seize { cell };
+    let refusal = check(world, PLAYER, &command).err();
+    let estimate = world.seize_estimate(PLAYER, cell);
+    let terms = estimate.map_or(String::new(), |e| {
+        format!(
+            " About {:.0}s and {} troops.",
+            e.seconds,
+            brief(f64::from(e.troops))
+        )
+    });
+    let words = format!("{} cells, undefended.{terms}", pocket.cells);
+    w.orders
+        .push(Order::Words(wrap(&words, (w.w / 7.1) as usize)));
+    let under_way = refusal == Some(Refusal::AlreadyAttacking);
+    w.act(
+        Style::Danger,
+        Label {
+            text: if world.allied(PLAYER, id) {
+                "BETRAY AND SEIZE"
+            } else {
+                "SEIZE POCKET"
+            },
+            key: "V",
+            aside: match refusal {
+                _ if under_way || session.pending(&command) => "ordered".into(),
+                Some(r) => short(r).into(),
+                None => estimate.map_or(String::new(), |e| format!("{:.0}s", e.seconds)),
+            },
+            refused: refusal.map(|r| r.to_string()),
+            note: Some("Takes this pocket and stops at its edge. Still an act of war.".into()),
+        },
+        Action::Order(command),
+    );
 }
 
 fn expedition(session: &Session, w: &mut Writer, cell: u32) {
@@ -972,6 +1031,9 @@ fn building(session: &Session, w: &mut Writer, id: u32) -> bool {
             );
         }
     }
+    if let Some((now, next)) = world.outpost_stats(id) {
+        outpost(w, now, next);
+    }
     if b.kind == BuildingKind::FlakTower {
         flak(w, b.level);
     } else if field::cluster_words(b.kind).is_none() {
@@ -1056,6 +1118,27 @@ fn building(session: &Session, w: &mut Writer, id: u32) -> bool {
     true
 }
 
+/// How well an outpost of this level holds, and the next one would.
+fn outpost(w: &mut Writer, now: OutpostStats, next: Option<OutpostStats>) {
+    w.field("Reach", format!("{:.0} cells", now.reach));
+    w.field("Attacker's odds", format!("divided by {}", now.odds));
+    w.field("Ground falls", format!("{} times slower", now.hold));
+    w.field("Destroyed by", format!("{} tank hits", now.hits));
+    if let Some(next) = next {
+        w.note(
+            &format!(
+                "Level {}: reach {:.0}, odds by {}, {} times slower, {} tank hits.",
+                next.level, next.reach, next.odds, next.hold, next.hits
+            ),
+            GREEN,
+        );
+    }
+    w.note(
+        "One missile or nuke destroys any level. A Flak Tower protects it.",
+        [74, 56, 38],
+    );
+}
+
 /// What a Flak Tower of this level stops, and the next one would.
 fn flak(w: &mut Writer, level: u32) {
     // One still going up is described as it will first stand.
@@ -1110,7 +1193,7 @@ fn boat(session: &Session, w: &mut Writer, id: u32) -> bool {
     true
 }
 
-fn unit(session: &Session, w: &mut Writer, id: u32) -> bool {
+fn unit(view: &View, session: &Session, w: &mut Writer, id: u32) -> bool {
     let world = &session.world;
     let Some(unit) = world.unit(id) else {
         return false;
@@ -1118,10 +1201,11 @@ fn unit(session: &Session, w: &mut Writer, id: u32) -> bool {
     let ours = unit.owner == PLAYER;
     let owner = world.nation(unit.owner).map_or("?", |n| n.name);
     let title = match unit.kind {
-        UnitKind::Tank => "Tank column",
-        UnitKind::Warship => "Warship",
+        _ if ours => view.state.hand.name(unit),
+        UnitKind::Tank => "Tank column".into(),
+        UnitKind::Warship => "Warship".into(),
     };
-    w.title(title, owner, Some(unit.owner));
+    w.title(&title, owner, Some(unit.owner));
     w.field("Strength", format!("{:.0}%", unit.health.max(0.)));
     gauge(w.c, Rect::new(w.x, w.y, w.w, 9.), unit.health / 100., GREEN);
     w.y += 16.;
@@ -1129,14 +1213,27 @@ fn unit(session: &Session, w: &mut Writer, id: u32) -> bool {
     if let Some(r) = &report {
         w.field("Reach", format!("{:.0} cells", r.radius));
         w.y += 3.;
-        w.note(r.text, INK);
+        let prey = world
+            .unit(id)
+            .and_then(|u| world.unit(u.chasing?))
+            .and_then(|p| Some((world.nation(p.owner)?.name, p.kind)));
+        match prey {
+            Some((whose, kind)) if ours => {
+                let what = match kind {
+                    UnitKind::Tank => "tank",
+                    UnitKind::Warship => "warship",
+                };
+                w.note(&format!("Chasing {whose}'s {what}."), INK);
+            }
+            _ => w.note(r.text, INK),
+        }
     }
     w.y += 4.;
     if ours {
         w.note(
             match unit.kind {
-                UnitKind::Tank => "Click ground or an enemy to send it there.",
-                UnitKind::Warship => "Click water near a coast to station it.",
+                UnitKind::Tank => "Right click ground or an enemy to send it, or drag it.",
+                UnitKind::Warship => "Right click water near a coast, or drag it there.",
             },
             [74, 56, 38],
         );

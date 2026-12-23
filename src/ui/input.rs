@@ -19,6 +19,10 @@ pub enum Gesture {
         from: [f32; 2],
         to: [f32; 2],
     },
+    /// One of our units is being dragged.
+    Carry(u32),
+    /// And put down.
+    Drop(u32, [f32; 2]),
     /// A slider held at `at` within `track`.
     Slide {
         action: Action,
@@ -34,6 +38,8 @@ enum Held {
     /// Paper, wood or brass with nothing to press.
     Panel,
     Map,
+    /// The map, with one of our units under the press.
+    Piece(u32),
 }
 
 struct Press {
@@ -74,6 +80,16 @@ impl Router {
         self.press = None;
     }
 
+    /// The press on the map was on one of our units, so a drag carries it
+    /// and leaves the map where it is.
+    pub fn grab(&mut self, unit: u32) {
+        if let Some(press) = &mut self.press
+            && matches!(press.held, Held::Map)
+        {
+            press.held = Held::Piece(unit);
+        }
+    }
+
     pub fn press(&mut self, at: [f32; 2], surface: &Surface) -> Option<Gesture> {
         let mut gesture = None;
         let held = match Canvas::hit_at(surface.hits, at) {
@@ -111,6 +127,7 @@ impl Router {
         match press.held {
             Held::Slider(action, track) => Some(Gesture::Slide { action, track, at }),
             Held::Map if press.dragged => Some(Gesture::MapDrag { from, to: at }),
+            Held::Piece(unit) if press.dragged => Some(Gesture::Carry(unit)),
             _ => None,
         }
     }
@@ -126,7 +143,8 @@ impl Router {
                     None => Gesture::Click(action),
                 })
             }
-            Held::Map if !press.dragged => Some(Gesture::MapClick(at)),
+            Held::Map | Held::Piece(_) if !press.dragged => Some(Gesture::MapClick(at)),
+            Held::Piece(unit) => Some(Gesture::Drop(unit, at)),
             _ => None,
         }
     }
@@ -208,6 +226,24 @@ mod tests {
                     to: [340., 310.]
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_piece_dragged_is_carried_and_the_map_stays() {
+        let (hits, blockers) = setup();
+        let surface = Surface {
+            hits: &hits,
+            blockers: &blockers,
+            map: true,
+        };
+        let mut router = Router::default();
+        router.press([300., 300.], &surface);
+        router.grab(7);
+        assert_eq!(router.motion([330., 300.]), Some(Gesture::Carry(7)));
+        assert_eq!(
+            router.release([340., 300.], &surface),
+            Some(Gesture::Drop(7, [340., 300.]))
         );
     }
 

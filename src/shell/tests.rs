@@ -5,7 +5,8 @@
 use super::*;
 use crate::game::Difficulty;
 use atomos::renderer::test_support::Scene;
-use salient_sim::{NationId, Target, UnitKind};
+use salient_sim::{NationId, Refusal, Target, UnitKind};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const SIZE: [u32; 2] = [1360, 800];
 
@@ -37,13 +38,20 @@ fn playing() -> Shell {
 }
 
 /// A shell on a device of its own.
+/// Held by the test that has a device. Several drivers coming and going at
+/// once stall now and then, and the run never ends.
+static GPU: Mutex<()> = Mutex::new(());
+
 struct Rig {
     scene: Scene,
     shell: Shell,
+    /// Last, so the device is gone before the next test makes one.
+    _turn: MutexGuard<'static, ()>,
 }
 
 impl Rig {
     fn new() -> Option<Self> {
+        let turn = GPU.lock().unwrap_or_else(PoisonError::into_inner);
         let scene = Scene::new((SIZE[0], SIZE[1]));
         if scene.is_none() {
             eprintln!("no GPU adapter; nothing exercised");
@@ -51,6 +59,7 @@ impl Rig {
         Some(Self {
             scene: scene?,
             shell: Shell::new(SIZE, 1., options()),
+            _turn: turn,
         })
     }
 
@@ -115,6 +124,77 @@ impl Rig {
         let top = Canvas::hit_at(&self.shell.hits, at).expect("a control there");
         assert_eq!(top.action, hit.action, "something lies over it");
         self.click(at);
+    }
+
+    fn right_click(&mut self, at: [f32; 2]) {
+        self.shell.pointer_moved(at);
+        self.shell.right_click();
+        self.frame(0.);
+    }
+
+    /// Look at a map position, and say where on screen it is.
+    fn look(&mut self, cell: [f32; 2], zoom: f32) -> [f32; 2] {
+        let camera = self.shell.camera_mut().expect("a map");
+        camera.set_zoom(zoom);
+        camera.look_at(cell);
+        self.frame(0.);
+        self.shell.screen_of(cell).expect("on screen")
+    }
+
+    fn right_click_map(&mut self, cell: [f32; 2]) {
+        let at = self.look(cell, 0.3);
+        self.right_click(at);
+    }
+
+    /// A match with a yard of ours and several tanks standing in it.
+    fn armed(nations: usize) -> Option<Self> {
+        let mut rig = Self::new()?;
+        rig.start(nations, 200_000.);
+        crate::script::army(rig.session());
+        rig.pass(20.);
+        assert!(rig.tanks().len() > 1, "no tanks");
+        Some(rig)
+    }
+
+    /// Our tanks' ids, TANK 1 first.
+    fn tanks(&mut self) -> Vec<u32> {
+        self.frame(0.);
+        self.shell.state.hand.tanks()
+    }
+
+    /// Where unit `id`'s model is drawn, with the camera over it.
+    fn model(&mut self, id: u32) -> [f32; 2] {
+        let at = self.session().world.unit(id).expect("alive").position;
+        self.look(at, 0.3);
+        let spot = self.shell.unit_spot(id).expect("drawn");
+        self.shell.screen_of(spot).expect("on screen")
+    }
+
+    fn bound_for(&mut self, id: u32) -> Option<[f32; 2]> {
+        self.session().world.unit_report(id)?.destination
+    }
+
+    /// A cell of our own ground well away from every unit.
+    fn open_ground(&mut self) -> [f32; 2] {
+        let home = self.centre_of(PLAYER);
+        let world = &self.session().world;
+        (1..20)
+            .flat_map(|i| {
+                let d = i as f32 * 3.;
+                [[d, 0.], [-d, 0.], [0., d], [0., -d]]
+            })
+            .map(|[x, y]| [home[0] + x, home[1] + y])
+            .find(|&[x, y]| {
+                let cell = y as u32 * world.map().width + x as u32;
+                world.owner().get(cell as usize) == Some(&PLAYER)
+                    && !world.map().terrain[cell as usize].is_water()
+                    && world.building_at(cell).is_none()
+                    && world
+                        .units()
+                        .iter()
+                        .all(|u| (u.position[0] - x).hypot(u.position[1] - y) > 9.)
+            })
+            .expect("open ground")
     }
 
     /// Bring a map position to the middle of the screen and click it.
@@ -280,12 +360,12 @@ fn tanks_are_bought_and_marched() {
         .position;
     assert!(now != tank.1, "the tank never moved");
 
-    // The roster jumps to it, and then a click on ground is an order.
+    // The roster jumps to it, and then a right click on ground is an order.
     rig.shell.state.selection = Selection::None;
     rig.click_action(|a| a == Action::GotoUnit(tank.0));
     assert_eq!(rig.shell.state.selection, Selection::Unit(tank.0));
     rig.pass(10.);
-    rig.click_map([home[0] - 6., home[1] - 3.]);
+    rig.right_click_map([home[0] - 6., home[1] - 3.]);
     assert_eq!(rig.shell.state.selection, Selection::Unit(tank.0));
     rig.pass(0.2);
     let moving = rig
@@ -319,11 +399,310 @@ fn tanks_are_bought_and_marched() {
         .expect("ground of theirs away from the plate");
     let command = Command::MoveUnit { id: tank.0, cell };
     assert_eq!(check(world, PLAYER, &command), Ok(()));
-    rig.click_cell(cell);
+    let there = adapter::cell_position(&rig.session().world, cell);
+    rig.right_click_map(there);
     assert_eq!(rig.shell.state.confirm, Some(Confirm::War(command, 2)));
     rig.click_action(|a| a == Action::Answer(true));
     rig.pass(0.2);
     assert!(rig.session().world.at_war(PLAYER, 2));
+}
+
+#[test]
+fn a_left_click_never_orders_and_a_right_click_does() {
+    let Some(mut rig) = Rig::armed(2) else { return };
+    let tank = rig.tanks()[0];
+    rig.shell.act(Action::GotoUnit(tank));
+    rig.pass(30.);
+    assert_eq!(rig.bound_for(tank), None);
+    let ground = rig.open_ground();
+    rig.click_map(ground);
+    rig.pass(0.2);
+    assert_eq!(rig.bound_for(tank), None, "a left click gave an order");
+    assert!(!matches!(rig.shell.state.selection, Selection::Unit(_)));
+    // With nothing picked up a right click only closes the file.
+    rig.right_click_map(ground);
+    assert_eq!(rig.shell.state.selection, Selection::None);
+
+    let model = rig.model(tank);
+    rig.click(model);
+    assert!(matches!(rig.shell.state.selection, Selection::Unit(_)));
+    let tank = rig.shell.picked()[0];
+    rig.right_click_map(ground);
+    rig.pass(0.2);
+    let to = rig.bound_for(tank).expect("no order");
+    assert!((to[0] - ground[0]).hypot(to[1] - ground[1]) < 2., "{to:?}");
+}
+
+#[test]
+fn a_drag_sends_the_unit_and_leaves_the_map_still() {
+    let Some(mut rig) = Rig::armed(2) else { return };
+    let tank = rig.tanks()[0];
+    rig.pass(30.);
+    let ground = rig.open_ground();
+    let model = rig.model(tank);
+    // Zoomed out enough to see both the tank and where it is to go.
+    let there = rig.shell.screen_of(ground).expect("on screen");
+    let drag = |rig: &mut Rig, to: [f32; 2]| {
+        rig.shell.pointer_moved(model);
+        rig.shell.press();
+        rig.shell.pointer_moved(to);
+        rig.frame(0.);
+    };
+
+    // Escape drops it, and letting go then does nothing.
+    drag(&mut rig, there);
+    assert!(rig.shell.state.hand.drag.is_some());
+    rig.shell.key(KeyCode::Escape);
+    rig.shell.release(false);
+    rig.pass(0.2);
+    assert!(rig.shell.state.hand.drag.is_none() && !rig.shell.state.menu);
+    let carried = rig.shell.picked()[0];
+    assert_eq!(rig.bound_for(carried), None);
+
+    // So does putting it back where it was.
+    let model = rig.model(tank);
+    rig.shell.pointer_moved(model);
+    rig.shell.press();
+    rig.shell.pointer_moved([model[0] + 80., model[1]]);
+    rig.shell.pointer_moved(model);
+    rig.shell.release(false);
+    rig.pass(0.2);
+    let carried = rig.shell.picked()[0];
+    assert_eq!(rig.bound_for(carried), None);
+
+    let model = rig.model(tank);
+    let there = rig.shell.screen_of(ground).expect("on screen");
+    rig.shell.pointer_moved(model);
+    rig.shell.press();
+    rig.shell.pointer_moved(there);
+    rig.frame(0.);
+    assert_eq!(
+        rig.shell.screen_of(ground),
+        Some(there),
+        "the map was panned"
+    );
+    rig.shell.release(false);
+    rig.pass(0.2);
+    let carried = rig.shell.picked()[0];
+    assert!(rig.bound_for(carried).is_some(), "no order");
+}
+
+#[test]
+fn tanks_sent_together_spread_out_and_war_is_asked_about_once() {
+    let Some(mut rig) = Rig::armed(2) else { return };
+    let tanks = rig.tanks();
+    rig.shell.key(KeyCode::KeyE);
+    assert_eq!(rig.shell.picked(), tanks);
+    rig.pass(30.);
+    let ground = rig.open_ground();
+    rig.right_click_map(ground);
+    rig.pass(0.2);
+    let mut spots: Vec<[f32; 2]> = tanks
+        .iter()
+        .map(|&id| rig.bound_for(id).expect("no order"))
+        .collect();
+    spots.dedup();
+    assert_eq!(spots.len(), tanks.len(), "on one cell: {spots:?}");
+
+    // Into a neighbour at peace: one question for the lot.
+    let theirs = rig.centre_of(2);
+    rig.right_click_map(theirs);
+    assert!(
+        matches!(rig.shell.state.confirm, Some(Confirm::War(_, 2))),
+        "{:?} {:?}",
+        rig.shell.state.confirm,
+        rig.shell.state.toast
+    );
+    assert_eq!(rig.shell.state.hand.held.len(), tanks.len() - 1);
+    rig.shell.act(Action::Answer(true));
+    assert_eq!(rig.shell.state.confirm, None);
+    rig.pass(0.2);
+    for &id in &tanks {
+        let unit = rig.session().world.unit(id).expect("alive");
+        assert_eq!(unit.objective, Some(2));
+    }
+
+    // Shift click takes one out of the group and puts it back.
+    rig.click_action(|a| a == Action::GotoUnit(tanks[0]));
+    assert_eq!(rig.shell.picked(), [tanks[0]]);
+    rig.shell
+        .gesture(Gesture::Click(Action::GotoUnit(tanks[1])), true);
+    assert_eq!(rig.shell.picked(), tanks[..2]);
+    rig.shell
+        .gesture(Gesture::Click(Action::GotoUnit(tanks[0])), true);
+    assert_eq!(rig.shell.picked(), [tanks[1]]);
+
+    // Tab goes on to the next in the roster.
+    rig.shell.key(KeyCode::Tab);
+    assert_ne!(rig.shell.picked(), [tanks[1]]);
+}
+
+#[test]
+fn our_tanks_are_picked_out_of_a_pile_with_theirs_nearer_the_pointer() {
+    let Some(mut rig) = Rig::new() else { return };
+    rig.start(4, 200_000.);
+    rig.session().passive = false;
+    crate::script::play(rig.session(), 150., true);
+    crate::script::melee(rig.session()).expect("tanks among ours");
+    rig.session().passive = true;
+    let apart = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let world = &rig.session().world;
+    let tanks = |ours: bool| {
+        world
+            .units()
+            .iter()
+            .filter(move |u| (u.owner == PLAYER) == ours && u.kind == UnitKind::Tank)
+            .map(|u| (u.id, u.position))
+    };
+    // Theirs nearest to any of ours, and where the two stand.
+    let (foe, at) = tanks(true)
+        .flat_map(|a| tanks(false).map(move |b| (a.1, b)))
+        .min_by(|a, b| apart(a.0, a.1.1).total_cmp(&apart(b.0, b.1.1)))
+        .map(|(ours, theirs)| (theirs.0, ours))
+        .expect("tanks of both");
+    // The rest of ours drive up to make a pile there.
+    let ids: Vec<u32> = tanks(true).map(|t| t.0).collect();
+    let cell = at[1] as u32 * world.map().width + at[0] as u32;
+    for id in ids {
+        let _ = rig.session().order(Command::MoveUnit { id, cell });
+    }
+    rig.pass(8.);
+    // From high enough, a pointer nearer theirs than any of ours that still
+    // has two of ours in a pile under it.
+    let (pointer, pile) = [0.3, 0.4, 0.5, 0.65, 0.8, 1.]
+        .into_iter()
+        .find_map(|zoom| {
+            rig.look(at, zoom);
+            let [fx, fy] = rig.shell.screen_of(rig.shell.unit_spot(foe)?)?;
+            let sight = rig.shell.sight()?;
+            (-30..=30)
+                .flat_map(|x| (-30..=30).map(move |y| [fx + x as f32, fy + y as f32]))
+                .find_map(|p| {
+                    let units = sight.own_units(p);
+                    let &(nearest, _) = units.first()?;
+                    let theirs = (p[0] - fx).hypot(p[1] - fy);
+                    let pile: Vec<u32> = units
+                        .iter()
+                        .filter(|u| u.0 <= nearest + 16.)
+                        .map(|u| u.1)
+                        .collect();
+                    (theirs < nearest && pile.len() > 1).then_some((p, pile))
+                })
+        })
+        .expect("a pile beside one of theirs");
+    let mut reached = Vec::new();
+    for _ in 0..pile.len() + 2 {
+        rig.click(pointer);
+        reached.extend(rig.shell.picked());
+    }
+    for id in pile {
+        assert!(reached.contains(&id), "{id} never picked: {reached:?}");
+    }
+}
+
+/// A match with another nation's pocket on our border, its file open.
+fn with_pocket() -> Option<(Rig, u32, u8)> {
+    let mut rig = Rig::new()?;
+    rig.start(4, 200_000.);
+    rig.session().passive = false;
+    crate::script::play(rig.session(), 150., true);
+    let pocket = (0..6_000).find_map(|_| {
+        let found = crate::script::pocket_to_seize(rig.session())
+            .filter(|p| !rig.session().world.at_war(PLAYER, p.owner));
+        if found.is_none() {
+            rig.session().step();
+        }
+        found
+    });
+    let pocket = pocket.expect("a pocket on our border");
+    rig.session().passive = true;
+    rig.shell.state.selection = Selection::Nation(pocket.owner, pocket.cell);
+    rig.frame(0.);
+    Some((rig, pocket.cell, pocket.owner))
+}
+
+#[test]
+fn seizing_from_the_file_asks_about_war_and_betrayal() {
+    let Some((mut rig, cell, them)) = with_pocket() else {
+        return;
+    };
+    let seize = Command::Seize { cell };
+    let order = |a| a == Action::Order(seize);
+    rig.click_action(order);
+    assert_eq!(rig.shell.state.confirm, Some(Confirm::War(seize, them)));
+    rig.click_action(|a| a == Action::Answer(false));
+    rig.pass(0.2);
+    assert!(!rig.session().world.at_war(PLAYER, them));
+    assert!(rig.session().world.seizures().is_empty());
+
+    // An ally's pocket is asked about as a betrayal.
+    let offer = Command::OfferAlliance { to: PLAYER };
+    rig.session().scripted.push((them, offer));
+    rig.pass(0.2);
+    let accept = Command::AcceptAlliance { from: them };
+    assert!(rig.session().order(accept).is_ok());
+    rig.pass(0.2);
+    assert!(rig.session().world.allied(PLAYER, them));
+    rig.click_action(order);
+    assert_eq!(rig.shell.state.confirm, Some(Confirm::Betray(seize, them)));
+    rig.click_action(|a| a == Action::Answer(true));
+    rig.pass(0.2);
+    assert!(!rig.session().world.allied(PLAYER, them));
+    let seizures = rig.session().world.seizures();
+    assert!(seizures.iter().any(|s| s.attacker == PLAYER), "no seizure");
+}
+
+#[test]
+fn a_pocket_we_do_not_touch_is_refused() {
+    let Some((mut rig, _, _)) = with_pocket() else {
+        return;
+    };
+    let far = (0..6_000).find_map(|_| {
+        let world = &rig.session().world;
+        let found = world
+            .pockets()
+            .into_iter()
+            .find(|p| p.owner != PLAYER && p.owner != 0 && !p.touches(PLAYER));
+        if found.is_none() {
+            rig.session().step();
+        }
+        found
+    });
+    let far = far.expect("a pocket away from us");
+    rig.shell.state.selection = Selection::Nation(far.owner, far.cell);
+    rig.frame(0.);
+    let seize = Action::Order(Command::Seize { cell: far.cell });
+    let hit = rig.shell.hits.iter().find(|h| h.action == seize);
+    let refused = hit.expect("the button").refused.clone();
+    assert_eq!(refused, Some(Refusal::PocketOutOfReach.to_string()));
+}
+
+#[test]
+fn a_right_click_on_their_tank_chases_it() {
+    let Some(mut rig) = Rig::new() else { return };
+    rig.start(4, 200_000.);
+    rig.session().passive = false;
+    crate::script::play(rig.session(), 150., true);
+    crate::script::melee(rig.session()).expect("tanks among ours");
+    rig.session().passive = true;
+    let ours = rig.tanks()[0];
+    let foe = rig
+        .session()
+        .world
+        .units()
+        .iter()
+        .find(|u| u.owner != PLAYER && u.kind == UnitKind::Tank)
+        .expect("theirs")
+        .id;
+    rig.shell.state.selection = Selection::Unit(ours);
+    let at = rig.model(foe);
+    rig.right_click(at);
+    if rig.shell.state.confirm.is_some() {
+        rig.click_action(|a| a == Action::Answer(true));
+    }
+    rig.pass(0.2);
+    let unit = rig.session().world.unit(ours).expect("alive");
+    assert!(unit.chasing.is_some(), "not chasing: {:?}", unit.objective);
 }
 
 #[test]
@@ -541,7 +920,7 @@ fn two_matches_run_to_victory_and_defeat_and_return_to_the_start() {
             rig.click_action(|a| a == Action::Begin);
             crate::script::play(rig.session(), 1500., false);
         } else {
-            let session = Session::with_start(map(8, 11), Difficulty::Hard, 500.);
+            let session = Session::with_start(map(8, 11), Difficulty::Brutal, 500.);
             rig.lay_out(session);
             rig.click_action(|a| a == Action::Begin);
             // We stand idle with nothing committed until we are overrun.

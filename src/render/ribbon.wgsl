@@ -75,17 +75,17 @@ fn vertex(
     let player = u32(globals.map.w);
     // Near to, a frontier is a fine line; it thickens as the map shrinks so
     // that it can still be read.
-    var half_width = mix(4.6, 3.4, far);
+    var half_width = mix(3.1, 2.4, far);
     if kind == BORDER {
         let mine = player != 0u && (first == player || second == player);
         if second == 0u { half_width *= 0.6; }
-        if mine { half_width *= mix(1.3, 1.85, far); }
+        if mine { half_width *= mix(1.35, 1.8, far); }
     } else if kind == TRAIL {
         half_width = 3.4 * param;
     } else if kind == AHEAD {
         half_width = 1.5;
     } else if kind == PATH {
-        half_width = 2.6;
+        half_width = 1.8;
     } else {
         half_width = 2.2 * param;
     }
@@ -98,7 +98,10 @@ fn vertex(
             hot = max(hot, heat_at(cell + off));
         }
         hot = smoothstep(0.25, 0.8, hot);
-        half_width *= 1.0 + hot * (0.05 + 0.75 * far);
+        // Our own fighting is the strongest line on the map.
+        let ours = player != 0u && (first == player || second == player);
+        if !ours { hot *= 0.45; }
+        half_width *= 1.0 + hot * select(0.1 + 0.3 * far, 0.25 + 0.55 * far, ours);
     }
     let reach = half_width + 2.0;
 
@@ -180,7 +183,7 @@ fn fragment(v: Varyings) -> @location(0) vec4f {
             if v.hot > 0.0 {
                 // A live front burns along its casing.
                 let flicker = 0.75 + 0.25 * sin(time * 7.0 - v.s * 0.35);
-                color = mix(color, srgb(255.0, 150.0, 30.0) * (0.8 + 0.5 * flicker), v.hot);
+                color = mix(color, srgb(232.0, 130.0, 28.0) * (0.75 + 0.35 * flicker), v.hot);
             }
         }
     } else if kind == TRAIL {
@@ -198,10 +201,10 @@ fn fragment(v: Varyings) -> @location(0) vec4f {
     } else if kind == PATH {
         let on = step(fract((v.s - time * v.period * 1.4) / (v.period * 1.7)), 0.6);
         color = mix(globals.palette[first].rgb, srgb(255.0, 244.0, 214.0), 0.55);
-        alpha = core * on;
+        alpha = core * on * 0.85;
         if v.layer == 0u {
             color = srgb(34.0, 26.0, 20.0);
-            alpha = outer * on;
+            alpha = outer * on * 0.6;
         }
     } else {
         color = mix(srgb(150.0, 40.0, 16.0), srgb(255.0, 236.0, 190.0), core);

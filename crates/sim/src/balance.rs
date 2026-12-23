@@ -118,6 +118,37 @@ pub const SURROUND_BONUS: f32 = 0.8;
 pub const CUT_OFF_DEFENCE: f32 = 0.5;
 /// Cut-off pieces smaller than this fall at once to an enemy at war.
 pub const POCKET_CELLS: usize = 200;
+
+// ---- Pockets (design section 17): land has to be held to be defended ----
+
+/// The largest a pocket may be, as a share of its owner's land; also the share
+/// a nation can lose on pocket terms before it has to rally.
+pub const POCKET_SHARE: f32 = 0.1;
+/// A patch new to being a pocket must be this much under the limit, so that
+/// one does not flicker in and out.
+pub const POCKET_ENTER: f32 = 0.9;
+/// Ticks in which a nation rallies from nothing left to lose to its full share.
+pub const POCKET_RALLY_TICKS: u64 = 300 * TICKS_PER_SECOND as u64;
+/// Ticks ground lately lost still counts to the size of the patch beside it.
+pub const POCKET_MEMORY_TICKS: u64 = 90 * TICKS_PER_SECOND as u64;
+/// Cells around a building other than an outpost that it holds.
+pub const HELD_RADIUS: u32 = 14;
+/// Cells of depth per second a pocket is taken at, on open ground.
+pub const POCKET_SPEED: f32 = 4.0;
+/// Troops a cell of pocket costs its taker.
+pub const POCKET_COST: f32 = 0.5;
+/// Fewest ticks between two looks over the map for pockets.
+pub const POCKET_LOOK_TICKS: u64 = 10;
+/// Cells of reach marked, and cells walked, in one tick.
+pub const POCKET_STAMP_BUDGET: usize = 60_000;
+pub const POCKET_WALK_BUDGET: usize = 30_000;
+
+// ---- Chasing ----
+
+/// Ticks between two looks at where a chased unit has got to.
+pub const CHASE_TICKS: u64 = TICKS_PER_SECOND as u64;
+/// Share of its range a chaser closes to before it halts.
+pub const CHASE_STAND: f32 = 0.9;
 /// Land ratio above which the smaller nation gets a comeback bonus.
 pub const COMEBACK_FROM: f32 = 2.0;
 /// Land ratio at which that bonus is largest.
@@ -214,10 +245,30 @@ pub const POPULATIONAL_POPULATION: f32 = 1_000.0;
 pub const POPULATIONAL_AVAILABILITY: f32 = 0.005;
 /// Replenishment added by any populational building.
 pub const POPULATIONAL_REPLENISH: f32 = 0.02;
+// Outposts have three levels (design section 17); each table is by level.
 /// Radius in cells an outpost defends.
-pub const OUTPOST_RADIUS: u32 = 16;
+pub const OUTPOST_RADIUS: [u32; 3] = [16, 18, 20];
+/// The entry of an outpost table for a building of `level`.
+fn outpost_step(level: u32) -> usize {
+    level.clamp(1, 3) as usize - 1
+}
+pub fn outpost_radius(level: u32) -> u32 {
+    OUTPOST_RADIUS[outpost_step(level)]
+}
+pub fn outpost_odds(level: u32) -> f32 {
+    OUTPOST_ODDS[outpost_step(level)]
+}
+pub fn outpost_hold(level: u32) -> f32 {
+    OUTPOST_HOLD[outpost_step(level)]
+}
+pub fn outpost_hits(level: u32) -> u8 {
+    OUTPOST_HITS[outpost_step(level)]
+}
+pub fn outpost_gun_damage(level: u32) -> f32 {
+    OUTPOST_GUN_DAMAGE[outpost_step(level)]
+}
 /// How much slower and dearer ground near an outpost is to take.
-pub const OUTPOST_HOLD: f32 = 2.0;
+pub const OUTPOST_HOLD: [f32; 3] = [2.0, 2.5, 3.0];
 
 /// How many times the base price the next level costs after `n` of them.
 pub fn price_factor(n: u32) -> f64 {
@@ -412,11 +463,12 @@ pub const UNIT_DAMAGE: f32 = 12.0;
 pub const SHIP_DAMAGE: f32 = 50.0;
 /// Radius of the ground one shot turns neutral.
 pub const SHELL_RADIUS: i64 = 2;
-/// Tank shots that destroy an outpost.
-pub const OUTPOST_HITS: u8 = 4;
+/// Tank hits that destroy an outpost.
+pub const OUTPOST_HITS: [u8; 3] = [4, 6, 8];
 /// An outpost's guns against hostile tanks: reach and damage per second.
 pub const OUTPOST_GUN_RANGE: u32 = 10;
-pub const OUTPOST_GUN_DAMAGE: f32 = 3.0;
+/// Damage an outpost does to hostile tanks in range each second.
+pub const OUTPOST_GUN_DAMAGE: [f32; 3] = [3.0, 5.0, 7.0];
 /// Health regained per second at home.
 pub const UNIT_REPAIR: f32 = 2.0;
 /// A warship is at home this near one of its ports.
@@ -518,7 +570,7 @@ pub const PACE_MEMORY: u64 = 30 * TICKS_PER_SECOND as u64;
 /// How far ahead of its own ground, in cells, a tank at war will drive.
 pub const TANK_LEAD: i64 = 8;
 /// An outpost also takes this much off the odds against the ground it covers.
-pub const OUTPOST_ODDS: f32 = 1.75;
+pub const OUTPOST_ODDS: [f32; 3] = [1.75, 2.25, 2.75];
 
 // ---- Floors under a collapse, and the price of storming the weak ----
 

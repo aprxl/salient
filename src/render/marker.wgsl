@@ -9,6 +9,9 @@ const MINE = 32u;
 const UNIT = 64u;
 const FIRING = 128u;
 const FADED = 256u;
+const THEIRS = 512u;
+const HUSH = 1024u;
+const COUNT_SHIFT = 11u;
 
 // Half extents of the quad in units of the sign's half width.
 const LOW = vec2f(-2.1, -1.2);
@@ -114,6 +117,24 @@ fn icon(kind: u32, p: vec2f, lod: f32) -> f32 {
     return textureSampleLevel(icon_map, clamped, uv, lod).r;
 }
 
+// A numeral from seven strokes, about one unit high.
+fn digit(n: u32, p: vec2f) -> f32 {
+    // Top, upper right, lower right, foot, lower left, upper left, middle.
+    var lit = array<u32, 10>(63u, 6u, 91u, 79u, 102u, 109u, 125u, 7u, 127u, 111u)[n];
+    var d = 10.0;
+    for (var i = 0u; i < 7u; i++) {
+        if (lit & (1u << i)) == 0u { continue; }
+        let centre = array<vec2f, 7>(
+            vec2f(0.0, 0.42), vec2f(0.24, 0.21), vec2f(0.24, -0.21), vec2f(0.0, -0.42),
+            vec2f(-0.24, -0.21), vec2f(-0.24, 0.21), vec2f(0.0, 0.0),
+        )[i];
+        let flat_stroke = i == 0u || i == 3u || i == 6u;
+        let half_size = select(vec2f(0.09, 0.28), vec2f(0.31, 0.09), flat_stroke);
+        d = min(d, rect(p - centre, half_size, 0.04));
+    }
+    return d;
+}
+
 fn turned(p: vec2f, angle: f32) -> vec2f {
     let c = cos(angle);
     let s = sin(angle);
@@ -138,7 +159,9 @@ fn model(p: vec2f, kind: u32, nation: u32, flags: u32, facing: f32, health: f32,
     let ink = srgb(30.0, 22.0, 16.0);
     let card = srgb(240.0, 230.0, 200.0);
     let gold = srgb(255.0, 214.0, 96.0);
-    let team = globals.palette[nation].rgb;
+    let theirs = (flags & THEIRS) != 0u;
+    var team = globals.palette[nation].rgb;
+    if theirs { team = mix(team, vec3f(luma(team)) * vec3f(0.95, 0.9, 0.8), 0.3) * 0.82; }
     let ship = kind == 10u;
     let mine = (flags & MINE) != 0u;
     let selected = (flags & SELECTED) != 0u;
@@ -149,16 +172,27 @@ fn model(p: vec2f, kind: u32, nation: u32, flags: u32, facing: f32, health: f32,
     // Shadow thrown on the table, and the ring of the chosen piece.
     let thrown = block(turned(ground - vec2f(0.4, -0.45), facing), ship);
     out = over(out, vec3f(0.0), (1.0 - smoothstep(-0.2, 0.45, thrown)) * 0.5);
+    // Ours stand in a pool of light.
+    if mine {
+        let pool = ellipse(p, vec2f(2.2, 1.65));
+        out = over(out, srgb(255.0, 244.0, 205.0), (1.0 - smoothstep(-1.1, 0.1, pool)) * 0.55);
+    }
     if selected {
-        let ring = ellipse(p, vec2f(2.15, 1.65));
-        let turn = atan2(p.y, p.x) * 6.0 + time * 2.5;
-        let dash = smoothstep(-0.35, -0.1, sin(turn));
-        out = over(out, ink, fill(abs(ring) - 0.16, px) * dash);
-        out = over(out, gold, fill(abs(ring) - 0.09, px) * dash);
+        // A broad white and gold ring that breathes.
+        let beat = 0.07 * sin(time * 5.0);
+        let ring = abs(ellipse(p, vec2f(2.1, 1.6) + beat));
+        let wide = max(0.2, 2.6 * px);
+        out = over(out, ink, fill(ring - wide - 1.4 * px, px));
+        out = over(out, gold, fill(ring - wide, px));
+        out = over(out, srgb(255.0, 255.0, 250.0), fill(ring - wide * 0.45, px));
     }
     // The side of the block, then its painted top.
     let low = block(turned(vec2f(p.x, (p.y + 0.34) / 0.75), facing), ship);
     let top = block(q, ship);
+    if mine {
+        out = over(out, ink, fill(min(low, top) - max(0.34, 3.4 * px), px));
+        out = over(out, srgb(255.0, 236.0, 160.0), fill(min(low, top) - max(0.25, 2.4 * px), px));
+    }
     out = over(out, ink, fill(min(low, top) - 0.13, px));
     out = over(out, srgb(92.0, 58.0, 32.0), fill(low, px));
     let grain = noise_level(q * vec2f(0.08, 0.5)).r;
@@ -205,7 +239,8 @@ fn model(p: vec2f, kind: u32, nation: u32, flags: u32, facing: f32, health: f32,
         out = over(out, card, fill(length(d) - 0.17 * kick, px));
     }
 
-    // A pennant in the nation's ink, standing high over everything.
+    // Our pennant in the nation's ink, standing high over everything.
+    if mine {
     let foot = turned(vec2f(-0.95, 0.0), -facing) * vec2f(1.0, 0.75);
     let pole = rect(p - foot - vec2f(0.0, 1.35), vec2f(0.06, 1.35), 0.03);
     out = over(out, ink, fill(pole - 0.07, px));
@@ -221,8 +256,20 @@ fn model(p: vec2f, kind: u32, nation: u32, flags: u32, facing: f32, health: f32,
     out = over(out, ink, fill(flag - 0.11, px));
     out = over(out, card, fill(flag - 0.03, px));
     out = over(out, team * 1.08, fill(flag + 0.09, px));
+    }
 
-    // Strength, always on show.
+    // Over the piece in hand, an arrow that bobs.
+    if selected {
+        let a = p - vec2f(0.35, 2.75 + 0.14 * sin(time * 5.0));
+        let tip = max(abs(a.x) * 0.9 - a.y * 0.75 - 0.1, a.y - 0.5);
+        out = over(out, ink, fill(tip - 0.16, px));
+        out = over(out, gold, fill(tip, px));
+    }
+
+    // Strength: ours always, others' once hurt.
+    if !mine && !selected && health > 0.999 {
+        return vec4f(out.color * out.alpha, out.alpha);
+    }
     let bar = p - vec2f(0.0, -1.55);
     out = over(out, ink, fill(rect(bar, vec2f(1.25, 0.2), 0.05), px));
     out = over(out, card, fill(rect(bar, vec2f(1.15, 0.11), 0.02), px));
@@ -235,7 +282,8 @@ fn model(p: vec2f, kind: u32, nation: u32, flags: u32, facing: f32, health: f32,
 fn fragment(v: Varyings) -> @location(0) vec4f {
     // Premultiplied, so a faded piece is scaled as a whole.
     let faded = ((v.info >> 16u) & FADED) != 0u;
-    return piece(v) * select(1.0, 0.28, faded);
+    let hushed = ((v.info >> 16u) & HUSH) != 0u;
+    return piece(v) * select(1.0, 0.28, faded) * select(1.0, 0.66, hushed);
 }
 
 fn piece(v: Varyings) -> vec4f {
@@ -257,6 +305,8 @@ fn piece(v: Varyings) -> vec4f {
     let gold = srgb(255.0, 214.0, 96.0);
     var team = globals.palette[nation].rgb;
     if nation == 0u { team = srgb(168.0, 150.0, 116.0); }
+    let theirs = (flags & THEIRS) != 0u;
+    if theirs { team = mix(team, vec3f(luma(team)) * vec3f(0.95, 0.9, 0.8), 0.24) * 0.86; }
     let pale = luma(team) > 0.27;
 
     // Paper grain and wear, fixed to each piece.
@@ -311,11 +361,12 @@ fn piece(v: Varyings) -> vec4f {
     out = over(out, vec3f(0.0), (1.0 - smoothstep(-0.45, 0.22, shade)) * 0.5);
 
     if selected {
-        let ring = ellipse(p + vec2f(0.0, 0.1), vec2f(1.92, 1.92 * sq));
-        let turn = atan2(p.y / sq, p.x) * 3.82 + time * 2.0;
-        let dash = smoothstep(-0.35, -0.1, sin(turn));
-        out = over(out, ink, fill(abs(ring) - 0.2, px) * dash);
-        out = over(out, gold, fill(abs(ring) - 0.11, px) * dash);
+        let beat = 0.07 * sin(time * 5.0);
+        let ring = abs(ellipse(p + vec2f(0.0, 0.1), vec2f(1.85, 1.85 * sq) + beat));
+        let wide = max(0.2, 2.4 * px);
+        out = over(out, ink, fill(ring - wide - 1.4 * px, px));
+        out = over(out, gold, fill(ring - wide, px));
+        out = over(out, srgb(255.0, 255.0, 250.0), fill(ring - wide * 0.45, px));
     }
 
     // Base: a turned wooden foot with a painted brass top.
@@ -355,7 +406,7 @@ fn piece(v: Varyings) -> vec4f {
     // towards the card and keep their full strength as a frame.
     let frame = team * (0.84 + grain * 0.34);
     if pale { field = mix(field, card, 0.6); }
-    if building {
+    if building && level == 0u {
         // Still pencilled in on kraft paper.
         let hatch = step(0.5, fract((q.x + q.y) * 2.6));
         field = mix(srgb(186.0, 160.0, 116.0), srgb(160.0, 136.0, 98.0), hatch);
@@ -381,7 +432,16 @@ fn piece(v: Varyings) -> vec4f {
     out = over(out, card * 0.92, scuff * fill(d, px) * 0.55);
 
     // Level studs along the foot of the sign: gold ones count fives.
-    if level > 0u && !building {
+    if level > 0u && kind == 7u {
+        // An outpost's level is read at a glance: fat pips on a dark plate.
+        let wide = f32(min(level, 3u)) * 0.4 + 0.1;
+        let plate = rect(p - vec2f(0.0, 1.22), vec2f(wide, 0.42), 0.16);
+        out = over(out, ink, fill(plate, px));
+        for (var i = 0u; i < min(level, 3u); i++) {
+            let x = (f32(i) - f32(min(level, 3u) - 1u) * 0.5) * 0.8;
+            out = over(out, gold, fill(length(p - vec2f(x, 1.22)) - 0.29, px));
+        }
+    } else if level > 0u {
         let fives = min(level / 5u, 4u);
         let ones = min(level - fives * 5u, 5u - fives);
         let count = fives + ones;
@@ -393,6 +453,15 @@ fn piece(v: Varyings) -> vec4f {
             out = over(out, select(brass * 1.25, srgb(232.0, 74.0, 40.0), five), fill(stud - 0.18, px));
             out = over(out, card, fill(length(p - vec2f(x - 0.05, 1.35)) - 0.05, px) * 0.8);
         }
+    }
+
+    // How many of its sort are folded into this sign.
+    let count = (flags >> COUNT_SHIFT) & 15u;
+    if count > 1u {
+        let at = p - vec2f(1.15, 3.05);
+        out = over(out, card, fill(length(at) - 0.82, px));
+        out = over(out, ink, fill(length(at) - 0.7, px));
+        out = over(out, card, fill(digit(count, at), px));
     }
 
     // Ledger strip: construction progress or damage.

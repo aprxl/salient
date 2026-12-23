@@ -3,8 +3,9 @@
 //! Prices rise with every level of a kind, so buying whatever has the highest
 //! `want / price` keeps a mix in proportion to what each personality wants.
 
+use crate::BuildingId;
 use crate::World;
-use crate::balance::{BUILDING_SPACING, CLUSTER_RADIUS, FLAK_RADIUS};
+use crate::balance::{BUILDING_SPACING, CLUSTER_RADIUS, FLAK_RADIUS, outpost_radius};
 use crate::command::Command;
 use crate::state::NationId;
 use crate::systems::buildings::{BuildingKind as K, BuildingKind};
@@ -285,6 +286,84 @@ fn wants(ctx: &Ctx, me: &Mind, threat: Option<Threat>) -> [f32; KINDS] {
     want
 }
 
+/// A post below full strength that covers a border someone might come over.
+fn post_to_raise(ctx: &Ctx, me: &Mind) -> Option<BuildingId> {
+    let world = ctx.world;
+    let owner = world.owner();
+    let width = world.map().width as usize;
+    let height = world.map().height as usize;
+    let attacked = ctx.board.get(me.id).attacked_by;
+    let theirs = |i: usize| {
+        let o = owner[i];
+        o != 0 && o != me.id && !world.allied(me.id, o)
+    };
+    let border = world.border_cells(me.id);
+    let step = (border.len() / 300).max(1);
+    // The stretch being invaded if any, else all that faces a stranger.
+    let facing: Vec<u32> = border
+        .iter()
+        .step_by(step)
+        .copied()
+        .filter(|&c| {
+            let (x, y) = (c as usize % width, c as usize / width);
+            [
+                (x + 3, y),
+                (x.wrapping_sub(3), y),
+                (x, y + 3),
+                (x, y.wrapping_sub(3)),
+            ]
+            .iter()
+            .any(|&(x, y)| {
+                x < width && y < height && {
+                    let i = y * width + x;
+                    theirs(i) && (attacked == 0 || attacked >> owner[i] & 1 != 0)
+                }
+            })
+        })
+        .collect();
+    world
+        .buildings()
+        .iter()
+        .filter(|b| b.owner == me.id && b.kind == K::Outpost && b.level < 3 && b.ready_at.is_none())
+        .filter_map(|b| {
+            let reach = outpost_radius(b.level) as f32;
+            let covered = facing
+                .iter()
+                .filter(|&&c| ctx.geo.distance(c, b.cell) <= reach)
+                .count();
+            (covered > 0).then_some((covered, b.id))
+        })
+        .max_by_key(|&(covered, id)| (covered, std::cmp::Reverse(id)))
+        .map(|(_, id)| id)
+}
+
+/// Holds a large pocket of its own that a stranger could walk into, with a
+/// post in it.
+fn garrison(ctx: &mut Ctx, me: &mut Mind) {
+    let world = ctx.world;
+    let tick = world.tick();
+    if tick < me.next_guard || !me.skill.punishes {
+        return;
+    }
+    let exposed = ctx.pockets.iter().find(|p| {
+        p.owner == me.id
+            && p.cells >= 150
+            && (1..=world.nations().len() as NationId)
+                .any(|o| p.touches(o) && !world.allied(me.id, o))
+    });
+    let Some(pocket) = exposed else {
+        return;
+    };
+    let cells = world.pocket_cells(pocket.cell);
+    for &cell in cells.iter().step_by((cells.len() / 12).max(1)) {
+        let kind = K::Outpost;
+        if ctx.order(me.id, Command::Build { kind, cell }) {
+            me.next_guard = tick + 90 * u64::from(crate::balance::TICKS_PER_SECOND);
+            return;
+        }
+    }
+}
+
 /// How many Flak Towers to have, and the level worth taking them to.
 fn flak_plan(ctx: &Ctx, me: &Mind) -> (u16, u32) {
     let world = ctx.world;
@@ -358,6 +437,7 @@ fn flak_site(world: &World, me: NationId) -> Option<u32> {
 }
 
 pub(super) fn think(ctx: &mut Ctx, me: &mut Mind, threat: Option<Threat>) {
+    garrison(ctx, me);
     let world = ctx.world;
     let Some(nation) = world.nation(me.id) else {
         return;
@@ -446,6 +526,21 @@ pub(super) fn think(ctx: &mut Ctx, me: &mut Mind, threat: Option<Threat>) {
         {
             return;
         }
+    }
+
+    // Posts are built up where the enemy will come, rather than sprinkled.
+    if want[slot(K::Outpost)] > 0.0
+        && owned[slot(K::Outpost)] >= 3
+        && let Some(id) = post_to_raise(ctx, me)
+        && let Some(price) = world.upgrade_cost(id)
+    {
+        for option in &mut options {
+            if option.2 == K::Outpost {
+                let score = f64::from(want[slot(K::Outpost)]) / price.max(1.0);
+                *option = (score, price, K::Outpost, Some(id));
+            }
+        }
+        options.sort_by(|a, b| b.0.total_cmp(&a.0));
     }
 
     let mut ground: Option<Ground> = None;

@@ -58,7 +58,15 @@ impl BuildingKind {
     }
 
     pub fn upgradable(self) -> bool {
-        self != Self::Outpost
+        self.max_level() > 1
+    }
+
+    /// The highest level one may be raised to.
+    pub fn max_level(self) -> u32 {
+        match self {
+            Self::Outpost | Self::FlakTower => 3,
+            _ => u32::MAX,
+        }
     }
 }
 
@@ -174,8 +182,7 @@ impl World {
     /// Price of the next level, if the building can have one.
     pub fn upgrade_cost(&self, id: BuildingId) -> Option<f64> {
         let b = self.building(id)?;
-        b.kind
-            .upgradable()
+        (b.level < b.kind.max_level())
             .then(|| (self.build_cost(b.owner, b.kind) * UPGRADE_COST).round())
     }
 
@@ -433,6 +440,8 @@ pub(crate) fn update(world: &mut World) {
         if b.ready_at.is_some_and(|ready| ready <= tick) {
             b.ready_at = None;
             b.level += 1;
+            // New works: what the old ones took is made good.
+            b.damage = 0;
             world.dirty |= 1 << b.owner;
             world.events.push(Event::BuildingFinished {
                 id: b.id,

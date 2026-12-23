@@ -64,6 +64,7 @@ struct Cluster {
     position: [f32; 2],
     push: [f32; 2],
     last: f32,
+    defender: u8,
 }
 
 /// Vertices of a sprite that hugs the ground over a wide area, and of others.
@@ -160,12 +161,14 @@ impl War {
                 position: front.cell,
                 push: front.push,
                 last: now,
+                defender: front.defender,
             });
             for a in 0..2 {
                 cluster.position[a] += (front.cell[a] - cluster.position[a]) * 0.12;
                 cluster.push[a] += (front.push[a] - cluster.push[a]) * 0.12;
             }
             cluster.last = now;
+            cluster.defender = front.defender;
         }
         self.clusters.retain(|_, c| now - c.last < FRONT_SECONDS);
     }
@@ -208,7 +211,7 @@ struct Builder<'a> {
 impl Builder<'_> {
     /// Glow and pushing arrows over active fronts, for when the single
     /// sparks are too small to see. All glows go under all arrows.
-    fn far_fronts(&mut self, war: &War) {
+    fn far_fronts(&mut self, war: &War, player: u8) {
         let weight = ((self.camera.zoom_level() - 0.3) / 0.45).clamp(0., 1.);
         if weight <= 0. {
             return;
@@ -216,7 +219,10 @@ impl Builder<'_> {
         for kind in [GLOW, CHEVRON] {
             for (&(x, y, attacker), cluster) in &war.clusters {
                 let quiet = self.now - cluster.last;
-                let strength = weight * ((FRONT_SECONDS - quiet) / 1.2).clamp(0., 1.);
+                // Other people's wars are told more softly than ours.
+                let ours = player != 0 && (attacker == player || cluster.defender == player);
+                let share = if ours { 1. } else { 0.55 };
+                let strength = share * weight * ((FRONT_SECONDS - quiet) / 1.2).clamp(0., 1.);
                 let length = cluster.push[0].hypot(cluster.push[1]);
                 if strength <= 0. || length < 0.2 {
                     continue;
@@ -698,6 +704,7 @@ pub fn strikes(
     heights: &Heightfield,
     camera: &GameCamera,
     now: f32,
+    player: u8,
 ) -> Strikes {
     let mut build = Builder {
         out: Strikes::default(),
@@ -705,7 +712,7 @@ pub fn strikes(
         camera,
         now,
     };
-    build.far_fronts(war);
+    build.far_fronts(war, player);
     for path in &overlay.paths {
         let mut travelled = 0.;
         for leg in path.points.windows(2) {

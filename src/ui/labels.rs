@@ -3,7 +3,7 @@
 
 use super::{
     Action, View,
-    canvas::{Align, Canvas, Pane, Rect, rgba},
+    canvas::{Align, Canvas, Pane, Rect, SMALLEST, rgba},
     field,
     fonts::{self, Face},
     hud::{self, Layout, ink},
@@ -123,6 +123,8 @@ pub fn draw(view: &View, session: &Session, c: &mut Canvas) {
     let replayed = owner.map(|owner| centres(owner, map.width as usize, world.nations().len()));
     let mut order: Vec<&salient_sim::Nation> = world.nations().iter().collect();
     order.sort_by_key(|n| (n.id != PLAYER, u32::MAX - n.land, n.id));
+    let mut near: Vec<NationId> = world.neighbours(PLAYER).map(|n| n.nation).collect();
+    near.sort_unstable();
     let mut tags = Vec::new();
     for n in order {
         let (land, centre) = match &replayed {
@@ -155,13 +157,28 @@ pub fn draw(view: &View, session: &Session, c: &mut Canvas) {
         if at[0] < 0. || at[1] < 0. || at[0] > c.size[0] || at[1] > c.size[1] {
             continue;
         }
-        let size = (radius * 0.2).clamp(11., 22.).round();
-        let w = fonts::width(&n.name.to_uppercase(), Face::Stencil, size) + 14.;
-        // Spawn poles and the replay show names alone.
-        let h = if spawning || replayed.is_some() {
-            size + 9.
+        // Neighbours, enemies and friends matter; the rest are only named.
+        let matters = n.id == PLAYER
+            || spawning
+            || replayed.is_some()
+            || near.contains(&n.id)
+            || world.at_war(PLAYER, n.id)
+            || world.allied(PLAYER, n.id);
+        // Among our own works, we know whose they are.
+        if n.id == PLAYER && !spawning && replayed.is_none() && radius > c.size[1] * 0.2 {
+            continue;
+        }
+        let size = if matters {
+            (radius * 0.13).clamp(11.5, 16.).round()
         } else {
-            size * 2.1 + 8.
+            SMALLEST
+        };
+        let w = fonts::width(&n.name.to_uppercase(), Face::Stencil, size) + 10.;
+        // Spawn poles and the replay show names alone.
+        let h = if spawning || replayed.is_some() || !matters {
+            size + 6.
+        } else {
+            size * 2.1 + 5.
         };
         let lift = if spawning { 30. } else { 0. };
         tags.push(Tag {
@@ -176,11 +193,14 @@ pub fn draw(view: &View, session: &Session, c: &mut Canvas) {
         let l = Layout::new(c.size, world.nations().len());
         let mut furniture = vec![l.ledger, l.board, l.tape, l.tray, l.chart, l.keys, l.lever];
         furniture.extend(field::roster_rect(session, &l));
+        // Nor over a sign, a target, or anything of ours standing there.
+        furniture.extend_from_slice(&c.keepout);
+        furniture.extend_from_slice(&c.blockers);
+        furniture.extend(field::own_signs(view, session, c.scale));
         furniture
     };
-    let kept = place(&tags, &avoid);
-    // A name steps down off a place about to be hit, and stays down while it
-    // burns.
+    let mut avoid = avoid;
+    // Names keep off a place about to be hit, and stay off while it burns.
     if replayed.is_none() {
         let coming = session
             .danger
@@ -202,15 +222,38 @@ pub fn draw(view: &View, session: &Session, c: &mut Canvas) {
                 continue;
             };
             let p = [p[0] / c.scale, p[1] / c.scale];
-            for &i in &kept {
-                if tags[i].rect.inset(-18.).contains(p) {
-                    tags[i].rect.y = p[1] + 24.;
-                }
-            }
+            avoid.push(Rect::new(p[0] - 24., p[1] - 24., 48., 48.));
         }
     }
-    // With a unit picked out a click on their ground is an order, so their
-    // name plate is the way to their file.
+    // Our own name is worth a step aside: our works usually stand where it
+    // would go.
+    if let Some(mine) = tags.first_mut().filter(|t| t.nation == PLAYER) {
+        let home = mine.rect;
+        let step = |dx: f32, dy: f32| Rect::new(home.x + dx, home.y + dy, home.w, home.h);
+        let free = |r: &Rect| !avoid.iter().any(|a| a.overlaps(r));
+        let found = [
+            (0., 0.),
+            (0., 45.),
+            (0., -45.),
+            (-home.w, 0.),
+            (home.w, 0.),
+            (0., 85.),
+            (0., -85.),
+            (-home.w * 1.5, -45.),
+            (home.w * 1.5, -45.),
+            (0., 130.),
+            (0., -130.),
+            (-home.w * 2., 45.),
+            (home.w * 2., 45.),
+        ]
+        .into_iter()
+        .map(|(dx, dy)| step(dx, dy))
+        .find(free);
+        mine.rect = found.unwrap_or(home);
+    }
+    let kept = place(&tags, &avoid);
+    // With a unit picked out their name plate is a button for their file,
+    // and gives way to any of our units under it.
     if matches!(view.state.selection, Selection::Unit(_)) && view.state.aim.is_none() {
         for &i in &kept {
             let tag = &tags[i];
@@ -245,28 +288,32 @@ fn plate(session: &Session, c: &mut Canvas, tag: &Tag, replay: bool, spawning: b
     };
     let r = tag.rect;
     let mine = n.id == PLAYER;
-    let alpha = if tag.size < 13. && !mine { 190 } else { 232 };
-    c.fill(Rect::new(r.x + 2., r.y + 3., r.w, r.h), [16, 10, 4, 80]);
+    // A plate without room for a figure is a nation that does not concern us.
+    let quiet = r.h < tag.size * 2. && !spawning && !replay;
+    let alpha = if quiet { 130 } else { 226 };
+    if !quiet {
+        c.fill(Rect::new(r.x + 2., r.y + 3., r.w, r.h), [16, 10, 4, 80]);
+    }
     c.fill(r, rgba(if mine { [250, 232, 200] } else { PAPER }, alpha));
     // A band of the nation's ink along the top.
-    c.fill(Rect::new(r.x, r.y, r.w, 3.5), rgba(hud::ink(n.id), 255));
-    c.frame(r, 1., rgba(INK, 170));
+    c.fill(Rect::new(r.x, r.y, r.w, 3.), rgba(hud::ink(n.id), 255));
+    c.frame(r, 1., rgba(INK, if quiet { 90 } else { 170 }));
     let cx = r.x + r.w * 0.5;
     c.stencil(
         &n.name.to_uppercase(),
         [cx, r.y + 1.],
         tag.size,
-        rgba(INK, 255),
+        rgba(INK, if quiet { 200 } else { 255 }),
         Align::Centre,
     );
     if spawning {
         return;
     }
-    if !replay {
+    if !replay && !quiet {
         c.figure(
             brief(f64::from(n.troops)),
-            [cx, r.y + tag.size * 1.2 + 2.],
-            (tag.size * 0.95).max(11.),
+            [cx, r.y + tag.size * 1.15 + 1.],
+            (tag.size * 0.95).max(SMALLEST),
             INK,
             Align::Centre,
         );

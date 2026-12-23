@@ -113,6 +113,29 @@ pub enum Pane {
 }
 
 pub const PANES: usize = 10;
+/// The smallest lettering, in interface units.
+pub const SMALLEST: f32 = 11.5;
+
+impl Op {
+    /// The same, `by` times as large about the screen's corner.
+    pub fn enlarge(&mut self, by: f32) {
+        let grow = |p: &mut [f32; 2]| *p = p.map(|v| v * by);
+        match self {
+            Op::Image { rect, .. } => {
+                *rect = Rect::new(rect.x * by, rect.y * by, rect.w * by, rect.h * by);
+            }
+            Op::Poly { points, .. } => points.iter_mut().for_each(grow),
+            Op::Disc { at, radius, .. } => {
+                grow(at);
+                *radius *= by;
+            }
+            Op::Text { at, size, .. } => {
+                grow(at);
+                *size *= by;
+            }
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
@@ -159,6 +182,8 @@ pub struct Canvas<'a> {
     pub hits: Vec<Hit>,
     /// Places that swallow the mouse.
     pub blockers: Vec<Rect>,
+    /// Signs and targets on the map, which names are not to be laid over.
+    pub keepout: Vec<Rect>,
     cache: &'a mut Cache,
     /// Drawing goes to the upper panes.
     popped: bool,
@@ -213,6 +238,7 @@ impl<'a> Canvas<'a> {
             panes: Default::default(),
             hits: Vec::new(),
             blockers: Vec::new(),
+            keepout: Vec::new(),
             cache,
             popped: false,
             only: None,
@@ -522,7 +548,8 @@ impl<'a> Canvas<'a> {
         self.ink_pane().push(Op::Text {
             text: text.into(),
             at,
-            size,
+            // Nothing smaller can be read at a glance on a 1080p screen.
+            size: size.max(SMALLEST),
             face,
             color,
             align,

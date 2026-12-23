@@ -4,8 +4,8 @@
 //!
 //! - `--seeds N` matches (default 6), from `--first S` (default 1)
 //! - `--size small|medium|large|mixed` (default mixed)
-//! - `--difficulty easy|normal|hard|mixed` (default normal); mixed deals all
-//!   three out within each match
+//! - `--difficulty easy|normal|hard|brutal|mixed` (default normal); mixed deals all
+//!   four out within each match
 //! - `--minutes M` to give up after (default 60)
 //! - `--human lazy|competent` puts a scripted player in as nation 1
 //! - `--log N` prints the story of one match from nation N's point of view
@@ -157,12 +157,23 @@ struct Report {
     islands_taken: usize,
     refused: u32,
     commands: u32,
+    /// Orders in each whole minute each living AI nation saw out.
+    minutes_of_orders: Vec<u32>,
+    /// Ticks from an invasion's start to the invaded nation's first order
+    /// that answers it.
+    answers: Vec<u32>,
+    seizures: u32,
+    /// Cells seized from the script, out of the most it ever held.
+    seized_from_script: u32,
+    script_peak: u32,
+    /// A digest of every order and when it was given.
+    hash: u64,
     think_total: Duration,
     think_worst: Duration,
     /// Nanoseconds of every think call.
     thinks: Vec<u32>,
     /// Per difficulty: nations dealt, alive at minute 20, land held at the end.
-    by_difficulty: [(u32, u32, f64); 3],
+    by_difficulty: [(u32, u32, f64); 4],
     /// Seconds from the script's offers to their answers, summed and counted,
     /// and the calm offers of the first ten minutes: (taken, answered).
     waited: (u64, u32),
@@ -240,6 +251,7 @@ fn line(r: &Report) -> String {
         r.winner.map_or("nobody", Personality::name),
         100.0 * r.winner_share
     );
+    let _ = write!(text, " | orders {} {:016x}", r.commands, r.hash);
     if let Some((out, share, won)) = r.human {
         let fate = match (won, out) {
             (true, _) => "WON".to_string(),
@@ -356,6 +368,41 @@ fn total(reports: &[Report]) {
     }
     let other: Vec<String> = other.iter().map(|(k, v)| format!("{k} {v:.1}")).collect();
     println!("per match: {}", other.join(", "));
+    let spread = |mut v: Vec<u32>| -> (f64, u32, u32, u32) {
+        v.sort_unstable();
+        let at = |q: f64| {
+            v.get((v.len().saturating_sub(1) as f64 * q) as usize)
+                .copied()
+                .unwrap_or(0)
+        };
+        let mean = v.iter().map(|&x| f64::from(x)).sum::<f64>() / v.len().max(1) as f64;
+        (mean, at(0.5), at(0.99), at(1.0))
+    };
+    let (mean, _, high, worst) = spread(
+        reports
+            .iter()
+            .flat_map(|r| r.minutes_of_orders.iter().copied())
+            .collect(),
+    );
+    let total = |f: fn(&Report) -> u32| reports.iter().map(|r| f64::from(f(r))).sum::<f64>();
+    println!(
+        "seizures per match {:.1}; the script lost {:.1}% of its peak land to them",
+        total(|r| r.seizures) / reports.len().max(1) as f64,
+        100.0 * total(|r| r.seized_from_script) / total(|r| r.script_peak).max(1.0)
+    );
+    println!("orders per nation per minute: mean {mean:.1}, 99th percentile {high}, worst {worst}");
+    let (mean, median, high, _) = spread(
+        reports
+            .iter()
+            .flat_map(|r| r.answers.iter().copied())
+            .collect(),
+    );
+    println!(
+        "first answer to an invasion: median {:.1} s, mean {:.1} s, 99th percentile {:.1} s",
+        f64::from(median) / 10.0,
+        mean / 10.0,
+        f64::from(high) / 10.0
+    );
     println!(
         "comebacks: {} of {} nations halved by minute 15 got back to 80% of their peak ({:.1}%)",
         reports.iter().map(|r| r.came_back).sum::<u32>(),
@@ -389,14 +436,14 @@ fn total(reports: &[Report]) {
                 .unwrap_or_default()
         );
     }
-    let mixed: [(u32, u32, f64); 3] = std::array::from_fn(|d| {
+    let mixed: [(u32, u32, f64); 4] = std::array::from_fn(|d| {
         reports.iter().fold((0, 0, 0.0), |a, r| {
             let b = r.by_difficulty[d];
             (a.0 + b.0, a.1 + b.1, a.2 + b.2)
         })
     });
     if mixed.iter().filter(|d| d.0 > 0).count() > 1 {
-        for (name, d) in ["easy", "normal", "hard"].iter().zip(mixed) {
+        for (name, d) in ["easy", "normal", "hard", "brutal"].iter().zip(mixed) {
             println!(
                 "{name:6}: {:.0}% alive at 20 min, {:.1}% of the land per match, {} wins",
                 100.0 * f64::from(d.1) / f64::from(d.0.max(1)),
@@ -513,16 +560,17 @@ fn run(o: &Options, seed: u64) -> Report {
     let level = |name: &str| match name {
         "easy" => Difficulty::Easy,
         "hard" => Difficulty::Hard,
+        "brutal" => Difficulty::Brutal,
         _ => Difficulty::Normal,
     };
-    let names = ["easy", "normal", "hard"];
+    let names = ["easy", "normal", "hard", "brutal"];
     let human: Option<NationId> = o.human.map(|_| 1);
     let mut director = Director::new(seed, level(&o.difficulty), &world, human);
     let count = world.nations().len();
     let mut dealt = vec![o.difficulty.as_str(); count];
     if o.difficulty == "mixed" {
         for (i, d) in dealt.iter_mut().enumerate() {
-            *d = names[(i + seed as usize) % 3];
+            *d = names[(i + seed as usize) % names.len()];
             director.set_difficulty(i as NationId + 1, level(d));
         }
     }
@@ -612,6 +660,9 @@ fn run(o: &Options, seed: u64) -> Report {
     let mut wars: Vec<(NationId, NationId, u32)> = Vec::new();
     let mut out_at: Vec<Option<u64>> = vec![None; count];
     let limit = o.minutes * 60 * SECOND;
+    let mut this_minute = vec![0u32; count];
+    // Invasions not yet answered: (invader, invaded, since).
+    let mut unanswered: Vec<(NationId, NationId, u64)> = Vec::new();
     for tick in 1..=limit {
         let started = Instant::now();
         let mut commands = director.think(&world);
@@ -621,7 +672,26 @@ fn run(o: &Options, seed: u64) -> Report {
         r.thinks
             .push(spent.as_nanos().min(u128::from(u32::MAX)) as u32);
         for (id, command) in &commands {
+            this_minute[usize::from(*id) - 1] += 1;
+            unanswered.retain(|&(by, to, since)| {
+                let answers = to == *id
+                    && match *command {
+                        Command::SetCommitment(_) | Command::CancelAttack { .. } => true,
+                        Command::Attack { target } => target == by,
+                        Command::OfferAlliance { to } => to == by,
+                        Command::Build { kind, .. } => kind == K::Outpost,
+                        Command::Strike { .. } | Command::MoveUnit { .. } => true,
+                        _ => false,
+                    };
+                if answers {
+                    r.answers.push((tick - since) as u32);
+                }
+                !answers
+            });
             r.commands += 1;
+            for byte in format!("{tick} {id} {command:?};").bytes() {
+                r.hash = (r.hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
             if let Err(why) = check(&world, *id, command) {
                 r.refused += 1;
                 let _ = writeln!(r.log, "REFUSED {id} {command:?}: {why}");
@@ -735,7 +805,16 @@ fn run(o: &Options, seed: u64) -> Report {
                 story(&mut r.log, &world, *event, watch, second);
             }
             match *event {
+                Event::SeizeEnded { target, cells, .. } => {
+                    r.seizures += 1;
+                    if human == Some(target) {
+                        r.seized_from_script += cells;
+                    }
+                }
                 Event::WarStarted { attacker, defender } => {
+                    if human != Some(defender) {
+                        unanswered.push((attacker, defender, tick));
+                    }
                     r.wars += 1;
                     if second < 900 {
                         r.early[(second / 60) as usize] += 1;
@@ -879,6 +958,20 @@ fn run(o: &Options, seed: u64) -> Report {
             }
             before.clear();
             before.extend_from_slice(owner);
+        }
+        // A minute nobody answered in is a minute it was not answered.
+        unanswered.retain(|w| tick - w.2 < 60 * SECOND);
+        if tick % (60 * SECOND) == 0 {
+            for n in world.nations() {
+                let i = usize::from(n.id) - 1;
+                if n.alive && human != Some(n.id) {
+                    r.minutes_of_orders.push(this_minute[i]);
+                }
+                this_minute[i] = 0;
+            }
+        }
+        if let Some(n) = human.and_then(|h| world.nation(h)) {
+            r.script_peak = r.script_peak.max(n.land);
         }
         if tick % SECOND == 0 {
             for n in world.nations().iter().filter(|n| n.alive) {
@@ -1202,6 +1295,100 @@ fn islands(map: &Map) -> Vec<Vec<u32>> {
 }
 
 /// A scripted stand-in for a person.
+/// What a player who knows the game buys next: the most worth for the gold,
+/// saving for it when it is not yet in hand.
+fn shop(world: &World, id: NationId) -> Option<Command> {
+    let n = world.nation(id)?;
+    let minutes = world.tick() / SECOND / 60;
+    let under_attack = world
+        .attacks()
+        .iter()
+        .any(|a| a.target == Target::Nation(id));
+    let of = |kind: K| {
+        world
+            .buildings()
+            .iter()
+            .filter(move |b| b.owner == id && b.kind == kind)
+    };
+    let mut best: Option<(f64, f64, Command)> = None;
+    for (kind, weight) in [
+        (K::Factory, 1.0),
+        (K::City, 0.95),
+        (K::Market, 0.75),
+        (K::Port, 0.4),
+        (K::Base, 0.3),
+        (K::Hospital, 0.2),
+        (
+            K::Bank,
+            if n.gold > n.storage() * 0.8 {
+                0.7
+            } else {
+                0.12
+            },
+        ),
+        (
+            K::Outpost,
+            if under_attack && of(K::Outpost).count() < 9 {
+                1.2
+            } else if minutes >= 8 && of(K::Outpost).count() < 3 {
+                0.4
+            } else {
+                0.0
+            },
+        ),
+        (
+            K::Silo,
+            if minutes >= 9 && of(K::Silo).count() < 3 {
+                1.4
+            } else {
+                0.0
+            },
+        ),
+    ] {
+        if weight <= 0.0 {
+            continue;
+        }
+        // Three of a kind for the cluster, then the cheapest upgrade.
+        let upgrade = (of(kind).count() >= 3 && kind != K::Outpost)
+            .then(|| {
+                of(kind)
+                    .filter(|b| b.ready_at.is_none())
+                    .filter_map(|b| Some((world.upgrade_cost(b.id)?, b.id)))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+            })
+            .flatten();
+        let (price, command) = match upgrade {
+            Some((price, building)) => (price, Command::Upgrade { id: building }),
+            None => {
+                let width = world.map().width;
+                let centre = n.centre[1] as u32 * width + n.centre[0] as u32;
+                let near = of(kind).next().map_or(centre, |b| b.cell);
+                let border = world.border_cells(id);
+                let cell = if kind == K::Port {
+                    border
+                        .iter()
+                        .copied()
+                        .find(|&c| world.check_site(id, kind, c).is_ok())
+                } else {
+                    world.placement_near(id, kind, near, 14).or_else(|| {
+                        let from = *border.get((minutes as usize * 97) % border.len().max(1))?;
+                        world.placement_near(id, kind, from, 14)
+                    })
+                };
+                let Some(cell) = cell else {
+                    continue;
+                };
+                (world.build_cost(id, kind), Command::Build { kind, cell })
+            }
+        };
+        let worth = weight / price.max(1.0);
+        if price <= n.storage() && best.is_none_or(|b| worth > b.0) {
+            best = Some((worth, price, command));
+        }
+    }
+    best.filter(|b| b.1 <= n.gold).map(|b| b.2)
+}
+
 /// The competent player's weapons: missiles to open a front, tanks to lead it.
 fn arms(world: &World, id: NationId) -> Vec<Command> {
     let mut orders = Vec::new();
@@ -1224,7 +1411,7 @@ fn arms(world: &World, id: NationId) -> Vec<Command> {
             .max_by_key(|b| b.level)
             .map(|b| b.cell)
     };
-    if (world.tick() / SECOND).is_multiple_of(30)
+    if (world.tick() / SECOND).is_multiple_of(10)
         && let Some(cell) = target(&[K::Outpost, K::City, K::Base])
         && world
             .strike_quote(id, StrikeKind::Missile, Some(cell))
@@ -1281,34 +1468,12 @@ impl Scripted {
                 break;
             }
         }
-        if second.is_multiple_of(if lazy { 20 } else { 3 }) {
-            let order: &[K] = if lazy {
-                &[K::Factory, K::City, K::Factory, K::Base, K::City]
-            } else {
-                &[
-                    K::Factory,
-                    K::Market,
-                    K::City,
-                    K::Factory,
-                    K::Port,
-                    K::City,
-                    K::Base,
-                    K::Factory,
-                    K::Market,
-                    K::City,
-                    K::Market,
-                    K::Hospital,
-                    K::Bank,
-                    K::Base,
-                    K::Outpost,
-                    K::Silo,
-                    K::Outpost,
-                    K::City,
-                    K::Outpost,
-                    K::Silo,
-                ]
-            };
-            orders.extend(self.build(world, id, order, lazy));
+        if lazy && second.is_multiple_of(20) {
+            let order = [K::Factory, K::City, K::Factory, K::Base, K::City];
+            orders.extend(self.build(world, id, &order, lazy));
+        }
+        if !lazy && second.is_multiple_of(3) {
+            orders.extend(shop(world, id));
         }
         let attacked: Vec<NationId> = world
             .attacks()
@@ -1413,7 +1578,7 @@ impl Scripted {
                     })
                     .max_by(|a, b| a.0.total_cmp(&b.0));
                 if let Some((chance, target)) = best
-                    && chance > if fronts == 0 { 1.2 } else { 1.7 }
+                    && chance > if fronts == 0 { 1.15 } else { 1.4 }
                     // With a full army, waiting costs more than a risk.
                     && (!watched(target) || fill > 0.9)
                 {

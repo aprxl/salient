@@ -112,7 +112,7 @@ fn built_up() -> World {
     world
 }
 
-fn refill(world: &mut World) {
+pub(super) fn refill(world: &mut World) {
     for id in 1..=3 {
         let max = world.stats(id).unwrap().max_troops;
         set_troops(world, id, max);
@@ -268,7 +268,7 @@ fn answered_at(
 }
 
 /// An outpost raised mid-war, its building time already past.
-fn raised(world: &mut World, id: NationId, x: u32, y: u32) {
+pub(super) fn raised(world: &mut World, id: NationId, x: u32, y: u32) {
     let built = start(world, id, K::Outpost, x, y);
     let at = world.buildings.iter().position(|b| b.id == built).unwrap();
     world.buildings[at].ready_at = None;
@@ -386,7 +386,7 @@ fn a_clear_advantage_wins_and_an_even_fight_stalls_at_a_price() {
 }
 
 /// Peers with a tank of `owner`, if any, at `x` on the middle row.
-fn with_tank(owner: NationId, x: u32) -> World {
+pub(super) fn with_tank(owner: NationId, x: u32) -> World {
     let mut world = peers();
     if owner != 0 {
         let home = if owner == 1 { 20 } else { 300 };
@@ -651,7 +651,7 @@ fn siege(percent: u8, posts: &[(u32, u32)], missile: bool) -> Siege {
     }
     world.step(&[(1, Command::SetCommitment(percent)), (1, attack(2))]);
     let centre = world.map().index(172, 65) as u32;
-    let ground = crate::systems::units::disc(&world, centre, OUTPOST_RADIUS as i64);
+    let ground = crate::systems::units::disc(&world, centre, outpost_radius(1).into());
     let mut out = Siege {
         half: 0,
         full: 600,

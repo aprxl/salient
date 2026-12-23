@@ -314,7 +314,7 @@ fn invade(ctx: &mut Ctx, me: &mut Mind, ports: &[u32], committed: f32) {
             }
             let theirs = ctx.board.get(held);
             if me.shun[usize::from(held)] > tick
-                || super::war::crowded(world, ctx.board, held, false)
+                || super::war::crowded(world, ctx.board, &me.skill, ctx.warred, held, false)
             {
                 continue;
             }

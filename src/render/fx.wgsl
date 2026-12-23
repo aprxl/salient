@@ -92,7 +92,7 @@ fn vertex(
         } else if kind == CHEVRON {
             // Constant on screen, marching the way the attack goes.
             along = direction;
-            let long = pixel * 11.0 * scale;
+            let long = pixel * 8.0 * scale * (0.65 + 0.35 * min(size, 1.0));
             half_size = vec2f(long, long * 0.95);
             let step = fract(globals.eye.w * 0.9 + seed);
             centre += vec3f(direction.x, 0.0, direction.y) * long * (step * 1.8 - 1.0);
@@ -368,7 +368,7 @@ fn fragment(v: Varyings) -> @location(0) vec4f {
             let glow = body * body * pulse;
             // `state.w` holds the radius; the glow builds as the view recedes.
             let strength = smoothstep(0.3, 0.8, globals.up.w);
-            out = vec4f(srgb(255.0, 122.0, 24.0) * glow * 0.85, glow * 0.6) * strength;
+            out = vec4f(srgb(255.0, 122.0, 24.0) * glow * 0.55, glow * 0.4) * strength;
         }
         case 15u: {
             // `state` is the march, then the strength.

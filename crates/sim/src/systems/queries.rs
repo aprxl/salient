@@ -10,8 +10,41 @@ use super::buildings::{Building, BuildingId, BuildingKind};
 use super::combat::{
     Ground, Speeds, collapse_rate, comeback_bonus, demand_on, front_share, pace, paced,
 };
+use super::pockets::bare_among;
 use super::territory::neighbours4;
 use super::units::{UnitKind, UnitStatusInput};
+
+/// What an outpost of one level does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutpostStats {
+    pub level: u32,
+    /// Cells it defends.
+    pub reach: f32,
+    /// What an attack's odds are divided by within reach.
+    pub odds: f32,
+    /// How much longer ground there takes.
+    pub hold: f32,
+    /// Tank hits that destroy it.
+    pub hits: u8,
+    /// Damage a second to hostile tanks, and how close they must be.
+    pub guns: f32,
+    pub gun_range: f32,
+}
+
+impl OutpostStats {
+    pub fn of(level: u32) -> Self {
+        let level = level.clamp(1, 3);
+        Self {
+            level,
+            reach: outpost_radius(level) as f32,
+            odds: outpost_odds(level),
+            hold: outpost_hold(level),
+            hits: outpost_hits(level),
+            guns: outpost_gun_damage(level),
+            gun_range: OUTPOST_GUN_RANGE as f32,
+        }
+    }
+}
 
 /// One named thing changing a front.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,6 +111,9 @@ pub struct FrontReport {
     pub attacker_losses: f32,
     pub defender_losses: f32,
     pub captured: u32,
+    /// Cells of the defender's pockets on this front, which fall whether the
+    /// front moves or not.
+    pub pocket_cells: u32,
 }
 
 /// Where a nation's population cap and army cap come from.
@@ -189,6 +225,7 @@ impl World {
                 attacker_losses: f.attacker_losses,
                 defender_losses: f.defender_losses,
                 captured: f.captured,
+                pocket_cells: 0,
             });
         }
         let order = self
@@ -217,14 +254,20 @@ impl World {
         let height = self.map.height as usize;
         let mut cells = 0u32;
         let mut covered = [0u32; 5];
+        let mut held = 0.0;
+        let mut facing = Vec::new();
         for &cell in self.border_cells(attacker) {
             neighbours4(width, height, cell as usize, |n| {
                 if self.grid.owner[n] != defender || self.grid.waste[n] != Waste::None {
                     return;
                 }
+                facing.push(n as u32);
                 let spot = ground.at(self, n as u32);
                 cells += 1;
-                covered[0] += u32::from(spot.outpost > 1.0);
+                covered[0] += u32::from(spot.post > 0);
+                if spot.post > 0 {
+                    held += spot.outpost;
+                }
                 covered[1] += u32::from(spot.homeland > 1.0);
                 covered[2] += u32::from(spot.supply < 1.0);
                 covered[3] += u32::from(spot.spear);
@@ -246,7 +289,9 @@ impl World {
         note("Momentum", true, 1.0 + momentum, 1.0);
         note("Surrounded", true, surround, 1.0);
         note("Underdog's defence", false, comeback, 1.0);
-        note("Outpost", false, OUTPOST_HOLD, share(covered[0]));
+        // The mean strength of the posts over the ground they cover.
+        let post = held / covered[0].max(1) as f32;
+        note("Outpost", false, post, share(covered[0]));
         note("Homeland", false, self.homeland_hold, share(covered[1]));
         note("Cut off", true, 1.0 / CUT_OFF_DEFENCE, share(covered[2]));
         note("Tank spearhead", true, TANK_ASSAULT, share(covered[3]));
@@ -264,8 +309,13 @@ impl World {
         } else {
             Verdict::Advancing
         };
+        facing.sort_unstable();
+        facing.dedup();
+        let pocket_cells = bare_among(self, defender, facing.into_iter()).len() as u32;
         let stall = if moving {
             None
+        } else if pocket_cells > 0 {
+            Some("Their line holds, but undefended pockets are falling.")
         } else {
             Some(if border == 0 {
                 "No open border: wasteland or water lies between."
@@ -315,7 +365,33 @@ impl World {
             attacker_losses: order.map_or(0.0, |a| a.attacker_losses),
             defender_losses: order.map_or(0.0, |a| a.defender_losses),
             captured: order.map_or(0, |a| a.captured),
+            pocket_cells,
         })
+    }
+
+    /// How far in cells a building acts: what an outpost defends, a Flak
+    /// Tower watches or a silo can fire. `None` for the others. A building
+    /// still going up answers for its first level.
+    pub fn building_reach(&self, id: BuildingId) -> Option<f32> {
+        let b = self.building(id)?;
+        match b.kind {
+            BuildingKind::Outpost => Some(outpost_radius(b.level) as f32),
+            BuildingKind::FlakTower => Some(FLAK_RADIUS as f32),
+            BuildingKind::Silo => {
+                Some(SILO_RANGE + SILO_RANGE_PER_LEVEL * b.level.saturating_sub(1) as f32)
+            }
+            _ => None,
+        }
+    }
+
+    /// What outpost `id` does now, and what the next level would, if any.
+    pub fn outpost_stats(&self, id: BuildingId) -> Option<(OutpostStats, Option<OutpostStats>)> {
+        let b = self
+            .building(id)
+            .filter(|b| b.kind == BuildingKind::Outpost)?;
+        let now = OutpostStats::of(b.level);
+        let next = (b.level.max(1) < b.kind.max_level()).then(|| OutpostStats::of(now.level + 1));
+        Some((now, next))
     }
 
     fn holdings(&self, nation: NationId) -> Vec<Building> {

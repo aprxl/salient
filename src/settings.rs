@@ -4,7 +4,7 @@
 
 use crate::{
     sound::{STEPS, Volumes},
-    ui::State,
+    ui::{Interface, State},
 };
 use std::{
     env, fs,
@@ -19,6 +19,7 @@ pub struct Settings {
     pub volumes: Volumes,
     /// The staff notes are switched off.
     pub notes_off: bool,
+    pub interface: Interface,
 }
 
 /// Where the file lives, if the system says.
@@ -54,6 +55,12 @@ pub fn parse(text: &str) -> Settings {
             "events" => v.events = level.unwrap_or(v.events),
             "alarms" => v.alarms = level.unwrap_or(v.alarms),
             "muted" => v.muted = switch.unwrap_or(v.muted),
+            "interface_size" => {
+                let found = Interface::ALL
+                    .iter()
+                    .find(|i| i.1.eq_ignore_ascii_case(value));
+                settings.interface = found.map_or(settings.interface, |i| i.0);
+            }
             "staff_notes" => settings.notes_off = !switch.unwrap_or(!settings.notes_off),
             _ => {}
         }
@@ -62,8 +69,13 @@ pub fn parse(text: &str) -> Settings {
 }
 
 pub fn write(s: &Settings) -> String {
+    let interface = Interface::ALL
+        .iter()
+        .find(|i| i.0 == s.interface)
+        .map_or("Normal", |i| i.1);
     format!(
-        "ambience = {}\nevents = {}\nalarms = {}\nmuted = {}\nstaff_notes = {}\n",
+        "interface_size = {interface}\n\
+         ambience = {}\nevents = {}\nalarms = {}\nmuted = {}\nstaff_notes = {}\n",
         s.volumes.ambience, s.volumes.events, s.volumes.alarms, s.volumes.muted, !s.notes_off
     )
 }
@@ -103,12 +115,14 @@ impl Settings {
         Settings {
             volumes: state.volumes,
             notes_off: state.notes.off,
+            interface: state.interface,
         }
     }
 
     pub fn apply(&self, state: &mut State) {
         state.volumes = self.volumes;
         state.notes.off = self.notes_off;
+        state.interface = self.interface;
     }
 }
 
@@ -129,6 +143,7 @@ mod tests {
         s.volumes.alarms = 10;
         s.volumes.muted = true;
         s.notes_off = true;
+        s.interface = Interface::Large;
         save_to(&path, &s).unwrap();
         assert_eq!(load_from(&path), s);
         // A second writing replaces the first.

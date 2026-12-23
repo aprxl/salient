@@ -4,7 +4,7 @@
 use super::{PLAYER, adapter::cell_position};
 use salient_sim::{
     NationId, StrikeKind, Target, World,
-    balance::{MIRV_COVER, NUKE_RADIUS},
+    balance::{HOMELAND_RADIUS, MIRV_COVER, NUKE_RADIUS},
 };
 use std::{cell::Cell, collections::BTreeMap};
 
@@ -16,6 +16,11 @@ const BUCKET: i32 = 12;
 const APART: f32 = 90.;
 /// An anchor stays put until the front has moved this far from it.
 const HOLD: f32 = 9.;
+/// The share of our land at the last alarm which, once we hold less of it,
+/// raises the alarm again.
+const WORSE: f32 = 0.9;
+/// Seconds a board stays large after its alarm.
+pub const LOUD: f32 = 6.;
 /// Ticks a sign outlives its front, so that a flickering one does not blink.
 const LINGER: u64 = 20;
 
@@ -36,12 +41,19 @@ pub struct Invasion {
     pub push: [f32; 2],
     /// Only a beachhead, with no war over a land border.
     pub landing: bool,
-    /// Interface time at which its sign was first shown, for the slam.
+    /// Interface time at which its alarm was last raised: when first shown,
+    /// and again when it got markedly worse.
     pub since: Option<f32>,
+    /// Our land when the alarm was raised.
+    mark: u32,
+    /// The front has reached the ground round our home.
+    homeland: bool,
     seen: u64,
     /// Where the sign hangs on screen, kept by the interface between frames.
     pub spot: Cell<Option<Spot>>,
     pub border: Vec<Pressed>,
+    /// The same border as a few clean lines, for drawing.
+    pub lines: Vec<Vec<Pressed>>,
 }
 
 /// Where an invasion's sign hangs.
@@ -122,6 +134,13 @@ pub struct Incoming {
     pub threatened: Vec<[f32; 2]>,
 }
 
+impl Invasion {
+    /// Whether it is still new, or newly worse, at interface time `time`.
+    pub fn loud(&self, time: f32) -> bool {
+        self.since.is_none_or(|s| time - s < LOUD)
+    }
+}
+
 #[cfg(test)]
 impl Invasion {
     /// A front with no war behind it, to try the interface on.
@@ -132,9 +151,12 @@ impl Invasion {
             push: [1., 0.],
             landing: false,
             since: None,
+            mark: 0,
+            homeland: false,
             seen: 0,
             spot: Cell::new(None),
             border: Vec::new(),
+            lines: Vec::new(),
         }
     }
 }
@@ -192,6 +214,12 @@ impl Danger {
             }
         }
         let mut old = std::mem::take(&mut self.invasions);
+        let us = world.nation(PLAYER);
+        let land = us.map_or(0, |n| n.land);
+        let home = us.map(|n| {
+            let [x, y] = world.map().spawns[n.spawn];
+            [x as f32 + 0.5, y as f32 + 0.5]
+        });
         for (nation, anchor, push, landing, border) in found {
             let nearest = old
                 .iter()
@@ -201,6 +229,11 @@ impl Danger {
                 .filter(|m| m.1 < APART)
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             let mut spot = None;
+            let near_home = home.is_some_and(|h| {
+                let reach = HOMELAND_RADIUS as f32;
+                border.iter().any(|b| distance(b.at, h) < reach)
+            });
+            let (mut mark, mut homeland) = (land, near_home);
             let (anchor, push, since) = match nearest {
                 Some((i, away)) => {
                     let was = old.swap_remove(i);
@@ -216,7 +249,12 @@ impl Danger {
                         was.push
                     };
                     spot = was.spot.get();
-                    (anchor, push, was.since)
+                    // Much land gone, or home newly reached: shout again.
+                    let worse =
+                        (land as f32) < was.mark as f32 * WORSE || near_home && !was.homeland;
+                    mark = if worse { land } else { was.mark };
+                    homeland |= was.homeland;
+                    (anchor, push, was.since.filter(|_| !worse))
                 }
                 None => (anchor, push, None),
             };
@@ -226,8 +264,11 @@ impl Danger {
                 push,
                 landing,
                 since,
+                mark,
+                homeland,
                 seen: tick,
                 spot: Cell::new(spot),
+                lines: front_lines(&border),
                 border,
             });
         }
@@ -236,6 +277,7 @@ impl Danger {
             let replaced = self.invasions.iter().any(|i| i.nation == gone.nation);
             if !replaced && tick < gone.seen + LINGER {
                 gone.border.clear();
+                gone.lines.clear();
                 self.invasions.push(gone);
             }
         }
@@ -313,6 +355,134 @@ fn pressed(world: &World) -> BTreeMap<NationId, Vec<Pressed>> {
         });
     }
     found
+}
+
+/// How far about itself a point of a front is averaged, to iron out fingers
+/// and notches.
+const IRON: f32 = 5.;
+/// Cells between the points a line keeps.
+const KNOT: f32 = 4.;
+/// The widest break a line runs across.
+const BRIDGE: f32 = 17.;
+
+/// A stretch of pressed points as a few smooth lines. However ragged the
+/// border, a line neither doubles back on itself nor crosses another: the
+/// points are averaged, thinned, joined by their shortest tree, and each tree
+/// gives up its longest paths.
+pub fn front_lines(samples: &[Pressed]) -> Vec<Vec<Pressed>> {
+    let ironed: Vec<Pressed> = samples
+        .iter()
+        .map(|s| {
+            let near = samples.iter().filter(|p| distance(p.at, s.at) < IRON);
+            let ([x, y, dx, dy], n) = near.fold(([0.; 4], 0.), |(m, n), p| {
+                (
+                    [
+                        m[0] + p.at[0],
+                        m[1] + p.at[1],
+                        m[2] + p.inward[0],
+                        m[3] + p.inward[1],
+                    ],
+                    n + 1.,
+                )
+            });
+            Pressed {
+                at: [x / n, y / n],
+                inward: unit([dx, dy]),
+            }
+        })
+        .collect();
+    let mut knots: Vec<Pressed> = Vec::new();
+    for p in ironed {
+        if knots.iter().all(|k| distance(k.at, p.at) >= KNOT) {
+            knots.push(p);
+        }
+    }
+    // The shortest tree joining what is near enough to join.
+    let n = knots.len();
+    let mut joined = vec![false; n];
+    let mut near: Vec<(f32, usize)> = vec![(f32::MAX, 0); n];
+    let mut tree: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for _ in 0..n {
+        let next = (0..n)
+            .filter(|&i| !joined[i])
+            .min_by(|&a, &b| near[a].0.total_cmp(&near[b].0))
+            .expect("one is left");
+        joined[next] = true;
+        let (away, from) = near[next];
+        if away <= BRIDGE {
+            tree[next].push(from);
+            tree[from].push(next);
+        }
+        for i in (0..n).filter(|&i| !joined[i]) {
+            let d = distance(knots[i].at, knots[next].at);
+            if d < near[i].0 {
+                near[i] = (d, next);
+            }
+        }
+    }
+    let mut used = vec![false; n];
+    let mut lines = Vec::new();
+    // The longest path left, until only twigs remain.
+    loop {
+        let far = |start: usize| {
+            let mut best = (0., vec![start]);
+            let mut open = vec![(0.0f32, vec![start])];
+            while let Some((length, path)) = open.pop() {
+                let at = path[path.len() - 1];
+                if length > best.0 {
+                    best = (length, path.clone());
+                }
+                for &next in &tree[at] {
+                    if !used[next] && !path.contains(&next) {
+                        let mut on = path.clone();
+                        on.push(next);
+                        open.push((length + distance(knots[at].at, knots[next].at), on));
+                    }
+                }
+            }
+            best
+        };
+        let longest = (0..n)
+            .filter(|&i| !used[i] && tree[i].iter().filter(|&&j| !used[j]).count() <= 1)
+            .map(far)
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((length, path)) = longest else {
+            break;
+        };
+        // A twig off a line already drawn says nothing new.
+        if length < if lines.is_empty() { 0. } else { BRIDGE * 1.5 } {
+            break;
+        }
+        for &i in &path {
+            used[i] = true;
+        }
+        lines.push(rounded(path.into_iter().map(|i| knots[i]).collect()));
+    }
+    lines.retain(|l| l.len() > 1);
+    lines
+}
+
+/// Cut the corners off a line, twice, keeping its ends.
+fn rounded(mut line: Vec<Pressed>) -> Vec<Pressed> {
+    for _ in 0..2 {
+        if line.len() < 3 {
+            break;
+        }
+        let mix = |a: Pressed, b: Pressed, t: f32| Pressed {
+            at: std::array::from_fn(|k| a.at[k] + (b.at[k] - a.at[k]) * t),
+            inward: unit(std::array::from_fn(|k| {
+                a.inward[k] + (b.inward[k] - a.inward[k]) * t
+            })),
+        };
+        let mut out = vec![line[0]];
+        for pair in line.windows(2) {
+            out.push(mix(pair[0], pair[1], 0.25));
+            out.push(mix(pair[0], pair[1], 0.75));
+        }
+        out.push(line[line.len() - 1]);
+        line = out;
+    }
+    line
 }
 
 /// Split one nation's pressed points into one stretch, or two if the fighting
@@ -564,6 +734,47 @@ mod tests {
         }
         assert!(ticks > 100, "the war was over in {ticks} ticks");
         assert!(steady * 2 > ticks, "still in {steady} of {ticks} ticks");
+    }
+
+    #[test]
+    fn a_ragged_front_is_drawn_as_one_line_that_never_crosses_itself() {
+        // A comb: fingers eight cells deep every ten cells.
+        let ragged: Vec<Pressed> = (0..60)
+            .map(|i| Pressed {
+                at: [100. + [0., 4., 8., 4.][i % 4], 40. + i as f32 * 2.5],
+                inward: [1., 0.],
+            })
+            .collect();
+        let lines = front_lines(&ragged);
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert!(line.windows(2).all(|p| p[1].at[1] != p[0].at[1]));
+        let down = line[line.len() - 1].at[1] > line[0].at[1];
+        assert!(line.windows(2).all(|p| (p[1].at[1] > p[0].at[1]) == down));
+        assert!((line[line.len() - 1].at[1] - line[0].at[1]).abs() > 120.);
+    }
+
+    #[test]
+    fn an_alarm_is_raised_again_only_when_things_get_much_worse() {
+        let mut s = crowded();
+        crate::script::invade(&mut s, 1).expect("a neighbour");
+        s.danger.stamp(10.);
+        assert!(
+            s.danger
+                .invasions
+                .iter()
+                .all(|i| i.loud(12.) && !i.loud(20.))
+        );
+        let world = &s.world;
+        let mut danger = s.danger.clone();
+        danger.update(world);
+        assert!(danger.invasions.iter().all(|i| i.since == Some(10.)));
+        // As if we had held far more when first told.
+        for i in &mut danger.invasions {
+            i.mark *= 2;
+        }
+        danger.update(world);
+        assert!(danger.invasions.iter().all(|i| i.since.is_none()));
     }
 
     #[test]

@@ -210,7 +210,7 @@ enum Spot {
     Folded(Rect),
 }
 
-const WIDE: f32 = 224.;
+const WIDE: f32 = 208.;
 
 /// Beside the roster in a roomy window; otherwise, or where that would lie
 /// over our buildings, at the left edge; folded if it would cover them there
@@ -232,7 +232,7 @@ fn place(
     } else if unfolded || clear(&aside) {
         Spot::Open(aside)
     } else {
-        Spot::Folded(Rect::new(tape.x, tape.y - 38., WIDE, 24.))
+        Spot::Folded(Rect::new(tape.x, tape.y - 30., WIDE, 22.))
     }
 }
 
@@ -244,11 +244,16 @@ pub fn draw(view: &View, session: &Session, layout: &Layout, anchor: Rect, c: &m
     if view.state.aim.is_some() {
         return;
     }
-    let lines = wrap(&note.words(session), 28);
+    let lines = wrap(&note.words(session), 26);
     let height = 74. + lines.len() as f32 * 14.;
     let ours = field::own_signs(view, session, c.scale);
     let unfolded = view.state.notes.unfolded == Some(note);
-    let spot = place(c.size, height, anchor, layout.tape, &ours, unfolded);
+    let mut spot = place(c.size, height, anchor, layout.tape, &ours, unfolded);
+    // With danger about, a note waits as a tab unless it is asked for.
+    let danger = !session.danger.invasions.is_empty() || !session.danger.incoming.is_empty();
+    if danger && !unfolded {
+        spot = Spot::Folded(Rect::new(layout.tape.x, layout.tape.y - 30., WIDE, 22.));
+    }
     // At the left edge an open file has the room to itself.
     let (Spot::Open(at) | Spot::Folded(at)) = spot;
     if at.x == layout.tape.x && view.state.selection != Selection::None {
@@ -263,8 +268,8 @@ pub fn draw(view: &View, session: &Session, layout: &Layout, anchor: Rect, c: &m
             }
             c.stencil(
                 &format!("+ {}", note.title()),
-                [r.x + 10., r.y + 4.],
-                13.,
+                [r.x + 10., r.y + 3.],
+                12.,
                 rgba(RED, 255),
                 Align::Left,
             );

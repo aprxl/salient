@@ -27,7 +27,7 @@ const RICH: f64 = 200_000.;
 
 /// Play the match forward, the player's side run by an AI of its own.
 pub(crate) fn play(session: &mut Session, seconds: f32, rich: bool) {
-    let mut proxy = Director::new(7, Difficulty::Hard, &session.world, None);
+    let mut proxy = Director::new(7, Difficulty::Brutal, &session.world, None);
     let _ = session.order(Command::Begin);
     let ticks = (seconds * 10.) as u32;
     let wanted = [
@@ -134,6 +134,11 @@ fn selection(session: &Session, what: &str) -> Option<Selection> {
         "unit" => world.units().first().map(|u| Selection::Unit(u.id)),
         "ship" => ship(session).map(|u| Selection::Unit(u.id)),
         "firing" => firing(session).map(|u| Selection::Unit(u.id)),
+        "outpost" => world
+            .buildings()
+            .iter()
+            .find(|b| b.owner == PLAYER && b.kind == BuildingKind::Outpost)
+            .map(|b| Selection::Building(b.id)),
         "flak" => world
             .buildings()
             .iter()
@@ -641,6 +646,98 @@ pub(crate) fn army(session: &mut Session) {
     }
 }
 
+/// Our first tank, the one the scenes of orders are about.
+fn first_tank(session: &Session) -> Option<&salient_sim::Unit> {
+    session
+        .world
+        .units()
+        .iter()
+        .find(|u| u.owner == PLAYER && u.kind == salient_sim::UnitKind::Tank)
+}
+
+/// A neighbour's tanks driven in among ours.
+pub(crate) fn melee(session: &mut Session) -> Result<(), String> {
+    use salient_sim::{BuildingKind as K, UnitKind};
+    army(session);
+    let them = neighbour(session).ok_or("no neighbour")?;
+    let width = session.world.map().width;
+    let cell_of = |p: [f32; 2]| p[1] as u32 * width + p[0] as u32;
+    let seat = cell_of(session.world.nation(them).ok_or("they fell")?.centre);
+    for _ in 0..12_000 {
+        let world = &session.world;
+        let posts: Vec<u32> = world
+            .buildings()
+            .iter()
+            .filter(|b| b.owner == them && b.kind == K::Outpost)
+            .map(|b| b.id)
+            .collect();
+        if world.unit_count(them, UnitKind::Tank) >= 3 {
+            break;
+        }
+        let order = if posts.len() < 3 {
+            world
+                .placement_near(them, K::Outpost, seat, 60)
+                .map(|cell| Command::Build {
+                    kind: K::Outpost,
+                    cell,
+                })
+        } else {
+            posts
+                .iter()
+                .map(|&at| Command::BuyUnit {
+                    kind: UnitKind::Tank,
+                    at,
+                })
+                .find(|c| salient_sim::check(world, them, c).is_ok())
+        };
+        if let Some(order) = order
+            && salient_sim::check(world, them, &order).is_ok()
+        {
+            session.scripted.push((them, order));
+        }
+        session.step();
+    }
+    let ours = first_tank(session).ok_or("we have no tank")?.position;
+    let theirs: Vec<u32> = session
+        .world
+        .units()
+        .iter()
+        .filter(|u| u.owner == them && u.kind == UnitKind::Tank)
+        .map(|u| u.id)
+        .collect();
+    if theirs.is_empty() {
+        return Err("they built no tank".into());
+    }
+    for (i, &id) in theirs.iter().enumerate() {
+        let at = [ours[0] + 5. - 4. * i as f32, ours[1] + 3. + 2. * i as f32];
+        let cell = cell_of(at);
+        session
+            .scripted
+            .push((them, Command::MoveUnit { id, cell }));
+    }
+    for _ in 0..1_500 {
+        session.step();
+        let near = session.world.units().iter().any(|u| {
+            u.owner == them && (u.position[0] - ours[0]).hypot(u.position[1] - ours[1]) < 9.
+        });
+        if near {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Another nation's pocket on our border, the largest once there is one.
+pub(crate) fn pocket_to_seize(session: &Session) -> Option<salient_sim::Pocket> {
+    let world = &session.world;
+    world
+        .pockets()
+        .into_iter()
+        .filter(|p| p.owner != PLAYER && p.cells >= 40)
+        .filter(|p| salient_sim::check(world, PLAYER, &Command::Seize { cell: p.cell }).is_ok())
+        .max_by_key(|p| p.cells)
+}
+
 /// The order that would send our first tank into a neighbour at peace with us.
 fn war_question(session: &Session) -> Option<crate::ui::Confirm> {
     let world = &session.world;
@@ -804,6 +901,9 @@ fn stage(shell: &mut Shell, scenario: &Scenario) -> Result<(), String> {
         if has("army") {
             army(session);
         }
+        if has("melee") {
+            melee(session)?;
+        }
         if has("battle") {
             battle(session)?;
         }
@@ -874,6 +974,56 @@ fn stage(shell: &mut Shell, scenario: &Scenario) -> Result<(), String> {
                 session.step();
             }
         }
+        if has("pocket") {
+            let found = (0..6_000).find_map(|_| {
+                let pocket = pocket_to_seize(session);
+                if pocket.is_none() {
+                    session.step();
+                }
+                pocket
+            });
+            let pocket = found.ok_or("no pocket came up on our border")?;
+            shell.state.selection = Selection::Nation(pocket.owner, pocket.cell);
+            if has("seizing") {
+                let command = Command::Seize { cell: pocket.cell };
+                session.order(command).map_err(|e| e.to_string())?;
+                for _ in 0..25 {
+                    session.step();
+                }
+            }
+        }
+        if has("ownpocket") || has("seized") {
+            // Ground of ours cut off; for "seized", with a neighbour in reach.
+            let found = (0..12_000).find_map(|_| {
+                let world = &session.world;
+                let found = world
+                    .pockets()
+                    .into_iter()
+                    .filter(|p| p.owner == PLAYER && p.cells >= 30)
+                    .find_map(|p| {
+                        if !has("seized") {
+                            return Some((p.cell, None));
+                        }
+                        let seize = Command::Seize { cell: p.cell };
+                        let them = world.nations().iter().find(|n| {
+                            n.id != PLAYER && salient_sim::check(world, n.id, &seize).is_ok()
+                        })?;
+                        Some((p.cell, Some((them.id, seize))))
+                    });
+                if found.is_none() {
+                    session.step();
+                }
+                found
+            });
+            let (cell, seize) = found.ok_or("no pocket of ours came up")?;
+            shell.state.selection = Selection::Nation(PLAYER, cell);
+            if let Some(order) = seize {
+                session.scripted.push(order);
+                for _ in 0..3 {
+                    session.step();
+                }
+            }
+        }
         if has("defeat") {
             session.fallen_at = Some(session.world.tick());
         }
@@ -895,8 +1045,43 @@ fn stage(shell: &mut Shell, scenario: &Scenario) -> Result<(), String> {
     }
     if let Some(what) = &scenario.select {
         let session = shell.session.as_ref().ok_or("nothing to select")?;
-        shell.state.selection =
-            selection(session, what).ok_or_else(|| format!("there is no {what} to select"))?;
+        shell.state.hand.muster(&session.world);
+        let tanks = shell.state.hand.tanks();
+        shell.state.selection = match what.as_str() {
+            "tank" if !tanks.is_empty() => shell.state.hand.take(&tanks[..1]),
+            "group" if tanks.len() > 1 => shell.state.hand.take(&tanks),
+            _ => selection(session, what).ok_or_else(|| format!("there is no {what} to select"))?,
+        };
+    }
+    if has("bound")
+        && let Some(session) = &mut shell.session
+    {
+        // The units in hand, on their way somewhere.
+        let picked = shell
+            .state
+            .hand
+            .picked(&session.world, shell.state.selection);
+        let to = first_tank(session).map(|u| {
+            let [x, y] = u.position;
+            (y as u32 + 14) * session.world.map().width + x as u32 + 12
+        });
+        if let Some(to) = to {
+            let to = crate::ui::hand::Target {
+                cell: to,
+                foe: None,
+            };
+            for command in crate::ui::hand::orders(&session.world, &picked, to)? {
+                session.order(command).map_err(|e| e.to_string())?;
+            }
+            for _ in 0..6 {
+                session.step();
+            }
+        }
+    }
+    if has("drag")
+        && let Selection::Unit(id) = shell.state.selection
+    {
+        shell.state.hand.drag = Some(id);
     }
     if has("build") {
         shell.state.aim = Some(Aim::Build(BuildingKind::City));
@@ -907,7 +1092,10 @@ fn stage(shell: &mut Shell, scenario: &Scenario) -> Result<(), String> {
     if has("tower") {
         shell.state.aim = Some(Aim::Build(BuildingKind::FlakTower));
     }
-    if has("aim") {
+    if has("post") {
+        shell.state.aim = Some(Aim::Build(BuildingKind::Outpost));
+    }
+    if has("aim") || has("blast") {
         shell.state.aim = Some(Aim::Strike(StrikeKind::Missile));
     }
     if has("warask") {
@@ -984,7 +1172,7 @@ pub fn film(scenario: &Scenario, frames: u32, mut keep: impl FnMut(Vec<u8>)) -> 
             setting: scenario.setting,
             nations: scenario.nations,
         });
-        let rich = has("rich") || has("mirv");
+        let rich = has("rich") || has("mirv") || has("melee");
         let gold = if rich { RICH } else { 500. };
         let difficulty = if has("finish") {
             Difficulty::Easy
@@ -1008,15 +1196,43 @@ pub fn film(scenario: &Scenario, frames: u32, mut keep: impl FnMut(Vec<u8>)) -> 
     // What was staged happened off the table; it is not fresh fighting.
     shell.lay_afresh();
 
+    // Ground an outpost could take, or one of theirs under a missile.
+    let target = (has("post") || has("blast")).then(|| {
+        let s = shell.session.as_ref()?;
+        let world = &s.world;
+        let home = world.nation(PLAYER)?.centre;
+        let off = |p: [f32; 2]| (p[0] - home[0]).hypot(p[1] - home[1]);
+        if has("post") {
+            let width = world.map().width;
+            let seat = home[1] as u32 * width + home[0] as u32;
+            let cell = world.placement_near(PLAYER, BuildingKind::Outpost, seat, 60)?;
+            Some(adapter::cell_position(world, cell))
+        } else {
+            world
+                .buildings()
+                .iter()
+                .filter(|b| b.owner != PLAYER && b.kind == BuildingKind::Outpost)
+                .map(|b| adapter::cell_position(world, b.cell))
+                .min_by(|a, b| off(*a).total_cmp(&off(*b)))
+        }
+    });
+    let target = target.flatten();
     // The camera, as the player would have left it.
     if matches!(screen, "match") {
         let zoom = scenario.zoom;
         let focus = match &scenario.focus {
             Focus::Cell(cell) => Some(*cell),
+            _ if target.is_some() => target,
             _ => shell.session.as_ref().and_then(|s| {
                 // A scene about the army looks at its crowded yard, or at
                 // the ship picked out.
+                if let Selection::Nation(_, cell) = shell.state.selection
+                    && (has("pocket") || has("ownpocket") || has("seized"))
+                {
+                    return Some(adapter::cell_position(&s.world, cell));
+                }
                 match scenario.select.as_deref() {
+                    Some("tank" | "group") => return first_tank(s).map(|u| u.position),
                     Some("ship") => return ship(s).map(|u| u.position),
                     Some("firing") => return firing(s).map(|u| u.position),
                     _ => {}
@@ -1042,8 +1258,23 @@ pub fn film(scenario: &Scenario, frames: u32, mut keep: impl FnMut(Vec<u8>)) -> 
     }
 
     let ui_size = shell.ui_size();
+    // With a unit dragged or aimed at them, the pointer rests on their tank.
+    let at_foe = (has("drag") || has("point")).then(|| {
+        let s = shell.session.as_ref()?;
+        let ours = first_tank(s)?.position;
+        let off = |p: [f32; 2]| (p[0] - ours[0]).hypot(p[1] - ours[1]);
+        let foe = s
+            .world
+            .units()
+            .iter()
+            .filter(|u| u.owner != PLAYER)
+            .min_by(|a, b| off(a.position).total_cmp(&off(b.position)))?;
+        shell.screen_of(foe.position)
+    });
     let pointer = scenario
         .pointer
+        .or_else(|| at_foe.flatten())
+        .or_else(|| target.and_then(|at| shell.screen_of(at)))
         .map(|p| [p[0].min(ui_size[0]), p[1].min(ui_size[1])]);
     let (device, queue) = canvas.gpu();
     let (device, queue) = (device.clone(), queue.clone());
@@ -1116,7 +1347,7 @@ mod tests {
             setting: crate::ui::Setup::default().setting,
             nations: 32,
         });
-        let mut session = Session::from_map(map, Difficulty::Hard);
+        let mut session = Session::from_map(map, Difficulty::Brutal);
         play(&mut session, 120., false);
         let (device, queue) = canvas.gpu();
         let (device, queue) = (device.clone(), queue.clone());
@@ -1197,7 +1428,7 @@ mod tests {
         let painted = ground::placement(world, BuildingKind::City).len();
         println!("placement wash: {:?} for {painted} squares", t.elapsed());
         let t = Instant::now();
-        let painted = ground::clusters(world).len();
+        let painted = ground::clusters(world, |_| true).len();
         println!("cluster ground: {:?} for {painted} squares", t.elapsed());
         shell.state.aim = Some(Aim::Build(BuildingKind::City));
         let mut held = [Duration::ZERO; 2];
@@ -1231,7 +1462,7 @@ mod tests {
             setting: crate::ui::Setup::default().setting,
             nations: 32,
         });
-        let mut session = Session::with_start(map, Difficulty::Hard, RICH);
+        let mut session = Session::with_start(map, Difficulty::Brutal, RICH);
         play(&mut session, 120., true);
         session.passive = true;
         let enemies: Vec<u8> = neighbours(&session).into_iter().take(3).collect();

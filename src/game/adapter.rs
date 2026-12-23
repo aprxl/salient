@@ -2,8 +2,8 @@
 
 use super::{PLAYER, Session};
 use crate::render::{
-    Arc, Burst, Counter, CounterKind, Explosion, Marker, MarkerKind, Mirv, Overlay, PathLine,
-    Relations, Shot, Submunition, TerritoryView, Warhead,
+    Arc, Burst, Counter, CounterKind, Explosion, MAX_NATIONS, Marker, MarkerKind, Mirv, Overlay,
+    PathLine, Relations, Shot, Submunition, TerritoryView, Warhead,
 };
 use salient_sim::{
     BuildingId, BuildingKind, NationId, Phase, StrikeKind, Target, TraderKind, UnitKind, World,
@@ -73,6 +73,28 @@ fn progress(world: &World, kind: BuildingKind, ready_at: Option<u64>) -> Option<
     Some((1. - left / total).clamp(0., 0.99))
 }
 
+/// Which signs and pieces matter just now: our own, and the defences and
+/// forces of nations we are fighting. The rest keep quiet on the map.
+fn stand_back(world: &World, markers: &mut [Marker]) {
+    let mut fought = [None; MAX_NATIONS + 1];
+    for m in markers {
+        m.ours = m.nation == PLAYER;
+        let armed = matches!(
+            m.kind,
+            MarkerKind::Outpost
+                | MarkerKind::FlakTower
+                | MarkerKind::Silo
+                | MarkerKind::Tank
+                | MarkerKind::Warship
+        );
+        let mut enemy = || {
+            *fought[usize::from(m.nation).min(MAX_NATIONS)]
+                .get_or_insert_with(|| world.at_war(PLAYER, m.nation))
+        };
+        m.quiet = !m.ours && m.kind != MarkerKind::Spawn && !(armed && enemy());
+    }
+}
+
 /// Everything besides the grids, at renderer time `now`.
 pub fn overlay(session: &Session, selection: Selection, now: f32) -> Overlay {
     let world = &session.world;
@@ -85,7 +107,6 @@ pub fn overlay(session: &Session, selection: Selection, now: f32) -> Overlay {
         marker.selected = selection == Selection::Building(b.id);
         overlay.markers.push(marker);
     }
-    overlay.patches = session.painted().to_vec();
     if world.phase() == Phase::Spawning {
         for (index, &[x, y]) in world.map().spawns.iter().enumerate() {
             let holder = world.spawn_holder(index);
@@ -140,7 +161,8 @@ pub fn overlay(session: &Session, selection: Selection, now: f32) -> Overlay {
         marker.heading = unit.heading;
         marker.unit = unit.id;
         marker.selected = selection == Selection::Unit(unit.id);
-        if (marker.selected || unit.owner == PLAYER) && unit.moving() {
+        // A patrol's wanderings are drawn only when it is picked out.
+        if (marker.selected || unit.owner == PLAYER && !unit.patrol) && unit.moving() {
             let mut points = vec![unit.position];
             points.extend(&unit.path);
             overlay.paths.push(PathLine {
@@ -215,6 +237,7 @@ pub fn overlay(session: &Session, selection: Selection, now: f32) -> Overlay {
             radius: WARHEAD_RADIUS as f32,
         });
     }
+    stand_back(world, &mut overlay.markers);
     overlay
 }
 

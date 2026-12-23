@@ -14,6 +14,14 @@ pub enum Event {
         defender: NationId,
     },
     /// Nothing was captured for long enough; the order is gone.
+    /// An order to seize a pocket is over: taken, held again, or out of reach.
+    SeizeEnded {
+        attacker: NationId,
+        target: NationId,
+        cell: u32,
+        /// Cells it took.
+        cells: u32,
+    },
     AttackSettled {
         attacker: NationId,
         target: Target,

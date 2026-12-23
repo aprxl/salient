@@ -23,6 +23,11 @@ pub enum Command {
     CancelAttack {
         target: NationId,
     },
+    /// Take the pocket holding `cell`, and only that: an act of war that
+    /// opens no front.
+    Seize {
+        cell: u32,
+    },
     /// Open a front against adjacent wasteland.
     ClearWaste,
     CancelClearWaste,
@@ -74,6 +79,12 @@ pub enum Command {
         id: u32,
         cell: u32,
     },
+    /// Follow another nation's unit of the same kind and fire on it: an act
+    /// of war.
+    ChaseUnit {
+        id: u32,
+        target: u32,
+    },
     /// Fire on a cell. A MIRV takes the whole nation that holds it.
     Strike {
         kind: StrikeKind,
@@ -95,6 +106,9 @@ pub enum Refusal {
     OwnNation,
     TargetEliminated,
     NoSharedBorder,
+    /// The ground is held, or too large to fall by itself.
+    NotAPocket,
+    PocketOutOfReach,
     AlreadyAttacking,
     NotAttacking,
     NoAdjacentWaste,
@@ -194,6 +208,8 @@ impl fmt::Display for Refusal {
             Self::SilosReloading => "Every silo in range is still reloading.",
             Self::OutOfRange => "No silo reaches that far.",
             Self::NoTarget => "There is nothing there to strike.",
+            Self::NotAPocket => "That ground is held: it is no pocket.",
+            Self::PocketOutOfReach => "The pocket does not touch your land.",
             Self::PortTooSmall => "Warships need a level 2 port, or three ports together.",
         })
     }
@@ -276,9 +292,16 @@ pub fn check(world: &World, nation: NationId, command: &Command) -> Result<(), R
         }
         Command::CancelAttack { target } => {
             running()?;
-            if !world.is_attacking(nation, Target::Nation(target)) {
+            let seizing = |s: &crate::Seizure| s.attacker == nation && s.target == target;
+            if !world.is_attacking(nation, Target::Nation(target))
+                && !world.seizures().iter().any(seizing)
+            {
                 return Err(Refusal::NotAttacking);
             }
+        }
+        Command::Seize { cell } => {
+            running()?;
+            world.check_seize(nation, cell)?;
         }
         Command::ClearWaste => {
             running()?;
@@ -372,6 +395,10 @@ pub fn check(world: &World, nation: NationId, command: &Command) -> Result<(), R
             running()?;
             world.check_move(nation, id, cell)?;
         }
+        Command::ChaseUnit { id, target } => {
+            running()?;
+            world.check_chase(nation, id, target)?;
+        }
         Command::Strike { kind, cell } => {
             running()?;
             world.check_strike(nation, kind, cell)?;
@@ -389,7 +416,9 @@ impl World {
                 return self.strike_quote(nation, kind, Some(cell)).betrays;
             }
             Command::Attack { target } => target,
-            Command::LaunchBoat { cell, .. } => *self.owner().get(cell as usize)?,
+            Command::LaunchBoat { cell, .. } | Command::Seize { cell } => {
+                *self.owner().get(cell as usize)?
+            }
             _ => return None,
         };
         self.allied(nation, victim).then_some(victim)

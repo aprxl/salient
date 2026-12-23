@@ -11,6 +11,7 @@ use crate::rng::Rng;
 use crate::systems::boats::Boat;
 use crate::systems::buildings::Building;
 use crate::systems::diplomacy::Relation;
+use crate::systems::pockets::{Pockets, Seizure};
 use crate::systems::strikes::Strike;
 use crate::systems::territory::{Grid, Scanner, WASTE_CONTACT, Workspace};
 use crate::systems::trade::Trader;
@@ -101,6 +102,8 @@ pub struct Nation {
     pub land: u32,
     /// The most cells it has owned since the match began.
     pub(crate) peak_land: u32,
+    /// Cells lost on pocket terms that it has not yet rallied from.
+    pub(crate) pocket_bled: f32,
     /// Troop count when the current war began; `None` at peace.
     pub baseline: Option<f32>,
     /// Where to put the label, in cell coordinates. Inside the largest
@@ -352,6 +355,8 @@ pub struct World {
     pub(crate) homeland_hold: f32,
     pub(crate) scanner: Scanner,
     pub(crate) work: Workspace,
+    pub(crate) pockets: Pockets,
+    pub(crate) seizures: Vec<Seizure>,
 }
 
 impl World {
@@ -537,6 +542,13 @@ impl World {
             mix(&mut hash, u64::from(n.weariness.to_bits()));
             mix(&mut hash, u64::from(n.baseline.map_or(0, f32::to_bits)));
         }
+        for n in &self.nations {
+            mix(&mut hash, u64::from(n.pocket_bled.to_bits()));
+        }
+        for s in &self.seizures {
+            mix(&mut hash, u64::from(s.cell) | u64::from(s.attacker) << 32);
+            mix(&mut hash, u64::from(s.captured));
+        }
         for a in &self.attacks {
             let target = match a.target {
                 Target::Nation(id) => u64::from(id),
@@ -563,6 +575,7 @@ impl World {
             mix(&mut hash, u64::from(t.position[0].to_bits()));
         }
         for u in &self.units {
+            mix(&mut hash, u64::from(u.chasing.unwrap_or(0)));
             mix(&mut hash, u64::from(u.health.to_bits()));
             mix(&mut hash, u64::from(u.position[0].to_bits()));
             mix(&mut hash, u64::from(u.position[1].to_bits()));

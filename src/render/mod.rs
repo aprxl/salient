@@ -676,7 +676,7 @@ impl WorldRenderer {
             &self.terrain.visible,
             camera.focal(),
         );
-        let strikes = fx::strikes(overlay, &self.war, &self.heights, camera, now);
+        let strikes = fx::strikes(overlay, &self.war, &self.heights, camera, now, self.player);
         let pieces = markers::layout(
             overlay,
             camera,

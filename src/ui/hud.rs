@@ -12,7 +12,11 @@ use super::{
     widgets::{self, Label, Style, brief, button, clock, grouped, percent},
 };
 use crate::{
-    game::{PLAYER, Session, adapter, adapter::Selection, feed::Tone},
+    game::{
+        PLAYER, Session, adapter,
+        adapter::Selection,
+        feed::{Line, Tone},
+    },
     render::nation_colors,
 };
 use salient_sim::{
@@ -35,23 +39,23 @@ pub struct Layout {
     pub dossier: Rect,
 }
 
-pub const TRAY_PITCH: f32 = 50.;
+pub const TRAY_PITCH: f32 = 43.;
 
 impl Layout {
     pub fn new([w, h]: [f32; 2], nations: usize) -> Self {
-        let ledger = Rect::new(12., 12., 334., 126.);
-        // A short window lists fewer, to leave the lever and roster room.
-        let rows = nations.min(if h < 640. { 4 } else { 8 }) as f32;
-        let board = Rect::new(w - 250., 12., 238., 44. + rows * 17.);
-        let chart = Rect::new(w - 216., h - 144., 204., 132.);
-        let keys = Rect::new(w - 216., h - 190., 204., 34.);
-        let top = board.y + board.h + 20.;
-        let lever = Rect::new(w - 96., top, 84., (keys.y - top - 16.).min(320.));
-        let tray_w = BuildingKind::ALL.len() as f32 * TRAY_PITCH + 14.;
-        let tray_x = ((w - tray_w) * 0.5).max(248.).min(chart.x - tray_w - 14.);
-        let tray = Rect::new(tray_x, h - 100., tray_w, 88.);
-        let tape = Rect::new(12., h - 134., (tray_x - 26.).min(340.), 122.);
-        let dossier = Rect::new(12., 150., 292., tape.y - 150. - 14.);
+        let ledger = Rect::new(10., 10., 288., 104.);
+        // Five places and our own; a short window lists fewer.
+        let rows = nations.min(if h < 640. { 4 } else { 6 }) as f32;
+        let board = Rect::new(w - 224., 10., 214., 34. + rows * 15.5);
+        let chart = Rect::new(w - 184., h - 118., 174., 108.);
+        let keys = Rect::new(w - 184., h - 150., 174., 26.);
+        let top = board.y + board.h + 12.;
+        let lever = Rect::new(w - 90., top, 80., (keys.y - top - 12.).min(230.));
+        let tray_w = BuildingKind::ALL.len() as f32 * TRAY_PITCH + 12.;
+        let tray_x = ((w - tray_w) * 0.5).max(238.).min(chart.x - tray_w - 12.);
+        let tray = Rect::new(tray_x, h - 78., tray_w, 68.);
+        let tape = Rect::new(10., h - 92., (tray_x - 20.).min(262.), 82.);
+        let dossier = Rect::new(12., 124., 292., tape.y - 124. - 12.);
         Self {
             ledger,
             board,
@@ -338,65 +342,54 @@ fn ledger(session: &Session, layout: &Layout, c: &mut Canvas) {
         return;
     };
     c.paper(r, Sheet::Ledger, Edge::Punched, 11);
-    let x = r.x + 30.;
-    let right = r.x + r.w - 12.;
-    let row = |c: &mut Canvas, y: f32, name: &str, value: f64, limit: f64, aside: String| {
-        c.stencil(name, [x, y + 3.], 14., rgba(INK, 255), Align::Left);
-        c.figure(grouped(value), [x + 152., y - 2.], 20., INK, Align::Right);
+    let x = r.x + 26.;
+    let right = r.x + r.w - 10.;
+    let row = |c: &mut Canvas, y: f32, name: &str, value: f64, limit: f64| {
+        c.stencil(name, [x, y + 2.], 13., rgba(INK, 255), Align::Left);
+        // However long the number, it starts clear of its name.
+        let text = grouped(value);
+        let room = 152. - fonts::width(name, Face::Stencil, 13.) - 6.;
+        let size = (18. * room / fonts::width(&text, Face::Figures, 18.)).min(18.);
         c.figure(
-            format!("/{}", grouped(limit)),
-            [x + 155., y + 3.],
-            13.,
+            text,
+            [x + 152., y - 1. + (18. - size) * 0.5],
+            size,
+            INK,
+            Align::Right,
+        );
+        let limit = if limit < 1e6 {
+            grouped(limit)
+        } else {
+            brief(limit)
+        };
+        c.figure(
+            format!("/{limit}"),
+            [x + 154., y + 3.],
+            11.5,
             [96, 76, 54],
             Align::Left,
         );
-        c.figure(aside, [right, y + 4.], 12., GREEN, Align::Right);
     };
     let income = world
         .nation(PLAYER)
         .map_or(0., |n| n.income() + n.trade_income());
-    row(
-        c,
-        r.y + 10.,
-        "GOLD",
-        stats.gold,
-        stats.storage,
-        format!("+{income:.0}/s"),
-    );
+    row(c, r.y + 6., "GOLD", stats.gold, stats.storage);
+    let bar = r.w - 36.;
     widgets::gauge(
         c,
-        Rect::new(x, r.y + 33., r.w - 42., 9.),
+        Rect::new(x, r.y + 27., bar, 7.),
         (stats.gold / stats.storage.max(1.)) as f32,
         [178, 132, 40],
     );
-    let elsewhere = stats.landed + stats.at_sea;
-    let aside = if elsewhere >= 1. {
-        format!("+{} abroad", brief(f64::from(elsewhere)))
-    } else {
-        format!("{:.0}% called up", stats.availability * 100.)
-    };
     row(
         c,
-        r.y + 48.,
+        r.y + 38.,
         "TROOPS",
         f64::from(stats.troops),
         f64::from(stats.max_troops),
-        String::new(),
     );
-    let falling = session.losses_per_second();
-    if falling >= 1. {
-        c.figure(
-            format!("falling {}/s", brief(f64::from(falling))),
-            [right, r.y + 82.],
-            12.,
-            RED,
-            Align::Right,
-        );
-    } else {
-        c.figure(aside, [right, r.y + 82.], 11., GREEN, Align::Right);
-    }
     // The gauge shows what is kept back and what the war may take.
-    let gauge = Rect::new(x, r.y + 71., r.w - 42., 11.);
+    let gauge = Rect::new(x, r.y + 59., bar, 9.);
     let share = stats.troops / stats.max_troops.max(1.);
     widgets::gauge(c, gauge, share, RED);
     let kept = (stats.reserve / stats.max_troops.max(1.)).clamp(0., 1.);
@@ -416,12 +409,14 @@ fn ledger(session: &Session, layout: &Layout, c: &mut Canvas) {
         let w = ((gauge.w - 2.) * lost).min(gauge.x + gauge.w - 1. - from);
         c.hazard(Rect::new(from, gauge.y + 1., w.max(3.), gauge.h - 2.), 255);
     }
+    let elsewhere = stats.landed + stats.at_sea;
+    let falling = session.losses_per_second();
     if c.place(
-        Rect::new(x, r.y + 46., r.w - 42., 48.),
+        Rect::new(x, r.y + 37., bar, 32.),
         Action::Goto(PLAYER),
         Some(format!(
-            "The army can hold {}: {} population, {:.0}% of it called up. Click for where it \
-             comes from.",
+            "The army can hold {}: {} population, {:.0}% of it called up. Blue is kept home, \
+             red may go to war. +{income:.0} gold a second. Click for where it comes from.",
             grouped(f64::from(stats.max_troops)),
             grouped(f64::from(stats.population)),
             stats.availability * 100.
@@ -429,34 +424,29 @@ fn ledger(session: &Session, layout: &Layout, c: &mut Canvas) {
         None,
     ) {
         c.fill(
-            Rect::new(x - 4., r.y + 46., r.w - 34., 22.),
+            Rect::new(x - 4., r.y + 38., bar + 8., 19.),
             [80, 50, 20, 30],
         );
     }
-    c.figure("kept home", [x, r.y + 82.], 11., BLUE, Align::Left);
-    c.figure("for war", [x + 72., r.y + 82.], 11., RED, Align::Left);
-    c.stencil("LAND", [x, r.y + 102.], 14., rgba(INK, 255), Align::Left);
+    // One line: what is coming in, or what is going wrong.
+    let (aside, ink) = if falling >= 1. {
+        (format!("-{}/s", brief(f64::from(falling))), RED)
+    } else if elsewhere >= 1. {
+        (format!("+{} abroad", brief(f64::from(elsewhere))), GREEN)
+    } else {
+        (format!("+{income:.0} gold/s"), GREEN)
+    };
+    let y = r.y + 80.;
+    c.stencil("LAND", [x, y + 1.], 13., rgba(INK, 255), Align::Left);
     c.figure(
         percent(stats.land_share),
-        [x + 58., r.y + 98.],
-        19.,
+        [x + 40., y - 1.],
+        16.,
         INK,
         Align::Left,
     );
-    let alive = world.nations().iter().filter(|n| n.alive).count();
-    c.typed(
-        format!("{alive}/{} nations", world.nations().len()),
-        [x + 118., r.y + 102.],
-        11.,
-        INK,
-    );
-    c.figure(
-        clock(world.tick()),
-        [right, r.y + 99.],
-        16.,
-        INK,
-        Align::Right,
-    );
+    c.figure(aside, [right - 46., y + 2.], 11.5, ink, Align::Right);
+    c.figure(clock(world.tick()), [right, y + 1.], 13., INK, Align::Right);
 }
 
 fn board(session: &Session, layout: &Layout, c: &mut Canvas) {
@@ -464,19 +454,19 @@ fn board(session: &Session, layout: &Layout, c: &mut Canvas) {
     c.paper(r, Sheet::Plain, Edge::Torn, 23);
     c.stencil(
         "ORDER OF BATTLE",
-        [r.x + r.w * 0.5, r.y + 6.],
-        15.,
+        [r.x + r.w * 0.5, r.y + 4.],
+        13.,
         rgba(INK, 255),
         Align::Centre,
     );
     c.fill(
-        Rect::new(r.x + 10., r.y + 28., r.w - 20., 1.),
+        Rect::new(r.x + 10., r.y + 23., r.w - 20., 1.),
         rgba(INK, 160),
     );
     let world = &session.world;
     let mut ranked: Vec<_> = world.nations().iter().filter(|n| n.alive).collect();
     ranked.sort_by(|a, b| b.land.cmp(&a.land).then(a.id.cmp(&b.id)));
-    let rows = ((r.h - 44.) / 17.).round() as usize;
+    let rows = ((r.h - 34.) / 15.5).round() as usize;
     let mine = ranked.iter().position(|n| n.id == PLAYER);
     let mut shown: Vec<usize> = (0..rows.min(ranked.len())).collect();
     if let (Some(mine), Some(last)) = (mine, shown.last_mut())
@@ -487,8 +477,8 @@ fn board(session: &Session, layout: &Layout, c: &mut Canvas) {
     let land = world.map().land_cells.max(1) as f32;
     for (row, &rank) in shown.iter().enumerate() {
         let n = ranked[rank];
-        let y = r.y + 32. + row as f32 * 17.;
-        let line = Rect::new(r.x + 6., y, r.w - 12., 17.);
+        let y = r.y + 26. + row as f32 * 15.5;
+        let line = Rect::new(r.x + 6., y, r.w - 12., 15.5);
         if n.id == PLAYER {
             c.fill(line, [190, 60, 44, 48]);
         }
@@ -502,26 +492,26 @@ fn board(session: &Session, layout: &Layout, c: &mut Canvas) {
         }
         c.figure(
             format!("{}", rank + 1),
-            [r.x + 24., y + 1.],
-            11.,
+            [r.x + 22., y + 1.],
+            11.5,
             INK,
             Align::Right,
         );
-        swatch(c, [r.x + 29., y + 4.], 9., n.id);
+        swatch(c, [r.x + 27., y + 3.], 9., n.id);
         let mut name = n.name.to_string();
         name.truncate(13);
-        c.typed(name, [r.x + 43., y + 1.], 12., INK);
+        c.typed(name, [r.x + 40., y + 1.], 11.5, INK);
         c.figure(
             percent(n.land as f32 / land),
-            [r.x + r.w - 54., y + 1.],
-            12.,
+            [r.x + r.w - 46., y + 1.],
+            11.5,
             INK,
             Align::Right,
         );
         c.figure(
             brief(f64::from(n.troops)),
-            [r.x + r.w - 10., y + 1.],
-            12.,
+            [r.x + r.w - 8., y + 1.],
+            11.5,
             INK,
             Align::Right,
         );
@@ -536,19 +526,19 @@ fn lever(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
     let cx = r.x + r.w * 0.5;
     c.stencil(
         "COMMIT",
-        [cx, r.y + 4.],
-        13.,
+        [cx, r.y + 3.],
+        12.,
         rgba(PAPER, 255),
         Align::Centre,
     );
-    let track = Rect::new(r.x + 8., r.y + 24., r.w - 16., r.h - 90.);
+    let track = Rect::new(r.x + 8., r.y + 19., r.w - 16., r.h - 65.);
     // The brass slot.
     c.fill(
-        Rect::new(cx - 9., track.y - 2., 18., track.h + 4.),
+        Rect::new(cx - 8., track.y - 2., 16., track.h + 4.),
         rgba(BRASS, 255),
     );
     c.fill(
-        Rect::new(cx - 4., track.y + 4., 8., track.h - 8.),
+        Rect::new(cx - 3.5, track.y + 4., 7., track.h - 8.),
         [24, 14, 6, 255],
     );
     let reach = track.h - 22.;
@@ -556,40 +546,34 @@ fn lever(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
     for step in 0..=10 {
         let y = y_of((step as f32 * 10.).max(1.));
         let long = step % 5 == 0;
-        let len = if long { 11. } else { 6. };
-        c.fill(Rect::new(cx - 10. - len, y, len, 1.5), rgba(PAPER, 210));
-        c.fill(Rect::new(cx + 10., y, len, 1.5), rgba(PAPER, 210));
+        let len = if long { 10. } else { 5. };
+        c.fill(Rect::new(cx - 9. - len, y, len, 1.5), rgba(PAPER, 210));
+        c.fill(Rect::new(cx + 9., y, len, 1.5), rgba(PAPER, 210));
     }
     let y = y_of(f32::from(set));
-    c.knob(Rect::new(cx - 29., y - 11., 58., 22.));
-    c.fill(Rect::new(cx - 20., y - 0.5, 40., 1.5), [255, 226, 190, 170]);
+    c.knob(Rect::new(cx - 25., y - 10., 50., 20.));
+    c.fill(Rect::new(cx - 17., y - 0.5, 34., 1.5), [255, 226, 190, 170]);
     c.place(
         track,
         Action::Lever,
         Some(format!(
-            "Willing to lose {set}% of our troops in war. Drag, scroll, or press [ and ]."
+            "Willing to lose {set}% of our troops in war; the rest stay home. Drag, scroll, or \
+             press [ and ]."
         )),
         None,
     );
-    let plate = Rect::new(r.x + 6., r.y + r.h - 62., r.w - 12., 56.);
+    let plate = Rect::new(r.x + 4., r.y + r.h - 42., r.w - 8., 38.);
     c.fill(plate, rgba(if spent { RED } else { PAPER }, 255));
     c.frame(plate.inset(2.), 1., rgba(INK, 150));
     let ink = if spent { PAPER } else { INK };
-    c.figure(
-        format!("{set}%"),
-        [cx, plate.y + 1.],
-        21.,
-        ink,
-        Align::Centre,
-    );
-    c.figure("to war", [cx, plate.y + 26.], 10., ink, Align::Centre);
+    c.figure(format!("{set}%"), [cx, plate.y], 18., ink, Align::Centre);
     let kept = session.world.nation(PLAYER).map_or(0., |n| {
         n.baseline.unwrap_or(n.troops) * (1. - f32::from(set) / 100.)
     });
     c.figure(
         format!("keep {}", brief(f64::from(kept))),
-        [cx, plate.y + 40.],
-        10.,
+        [cx, plate.y + 22.],
+        11.5,
         ink,
         Align::Centre,
     );
@@ -628,37 +612,67 @@ fn keys(session: &Session, layout: &Layout, c: &mut Canvas) {
     }
 }
 
+/// Seconds after which a signal fades, and after which it is taken down.
+const STALE: (u64, u64) = (25, 80);
+
+/// Whether a board, a flag or a card on the map is saying this now.
+fn on_the_map(session: &Session, line: &Line) -> bool {
+    let danger = &session.danger;
+    line.tone == Tone::Alarm
+        && (line.text.ends_with("HAS ATTACKED US")
+            && danger
+                .invasions
+                .iter()
+                .any(|i| Some(i.nation) == line.about)
+            || line.text.contains(" INBOUND FROM ") && !danger.incoming.is_empty())
+}
+
+/// The teleprinter roll, as long as what there is to say.
 fn tape(session: &Session, layout: &Layout, c: &mut Canvas) {
-    let r = layout.tape;
-    c.paper(r, Sheet::Plain, Edge::Cut, 31);
-    // Sprocket holes of the teleprinter roll.
-    let mut y = r.y + 7.;
-    while y < r.y + r.h - 4. {
-        c.disc([r.x + 7., y], 2.2, [60, 40, 20, 190]);
-        c.disc([r.x + r.w - 7., y], 2.2, [60, 40, 20, 190]);
-        y += 12.;
-    }
-    c.stencil(
-        "SIGNALS",
-        [r.x + 18., r.y + 3.],
-        13.,
-        rgba(INK, 235),
-        Align::Left,
-    );
-    let columns = ((r.w - 36.) / 7.) as usize;
-    let room = ((r.h - 26.) / 14.) as usize;
-    let mut printed: Vec<(String, Tone, Option<NationId>)> = Vec::new();
+    let full = layout.tape;
+    let now = session.world.tick();
+    let second = u64::from(TICKS_PER_SECOND);
+    let columns = ((full.w - 32.) / 7.) as usize;
+    let room = ((full.h - 22.) / 14.) as usize;
+    let mut printed: Vec<(String, Tone, Option<NationId>, bool)> = Vec::new();
     for line in session.feed.lines.iter().rev() {
+        let age = now.saturating_sub(line.tick) / second;
+        if age > STALE.1 {
+            break;
+        }
+        if on_the_map(session, line) {
+            continue;
+        }
         let parts = wrap(&line.text, columns.max(12));
         if printed.len() + parts.len() > room {
             break;
         }
         for part in parts.into_iter().rev() {
-            printed.push((part, line.tone, line.about));
+            printed.push((part, line.tone, line.about, age > STALE.0));
         }
     }
-    let base = r.y + r.h - 20.;
-    for (i, (text, tone, about)) in printed.into_iter().enumerate() {
+    if printed.is_empty() {
+        return;
+    }
+    let tall = 22. + printed.len() as f32 * 14.;
+    let r = Rect::new(full.x, full.y + full.h - tall, full.w, tall);
+    c.paper(r, Sheet::Plain, Edge::Cut, 31);
+    // Sprocket holes of the teleprinter roll.
+    let mut y = r.y + 7.;
+    while y < r.y + r.h - 4. {
+        c.disc([r.x + 6., y], 2., [60, 40, 20, 190]);
+        c.disc([r.x + r.w - 6., y], 2., [60, 40, 20, 190]);
+        y += 12.;
+    }
+    c.stencil(
+        "SIGNALS",
+        [r.x + 14., r.y + 2.],
+        12.,
+        rgba(INK, 235),
+        Align::Left,
+    );
+    let base = r.y + r.h - 17.;
+    for (i, (text, tone, about, old)) in printed.into_iter().enumerate() {
         let y = base - i as f32 * 14.;
         let color = match tone {
             Tone::Alarm => RED,
@@ -666,12 +680,20 @@ fn tape(session: &Session, layout: &Layout, c: &mut Canvas) {
             Tone::World => [112, 92, 68],
         };
         if let Some(about) = about {
-            let row = Rect::new(r.x + 14., y, r.w - 28., 14.);
+            let row = Rect::new(r.x + 12., y, r.w - 24., 14.);
             if c.hit(row, Action::Goto(about)) {
                 c.fill(row, [80, 50, 20, 34]);
             }
         }
-        c.worn(text, [r.x + 18., y], 12., color);
+        let alpha = if old { 120 } else { 255 };
+        c.text(
+            text,
+            [r.x + 14., y],
+            Face::Worn,
+            12.,
+            rgba(color, alpha),
+            Align::Left,
+        );
     }
 }
 
@@ -682,8 +704,8 @@ fn tray(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
     let gold = world.nation(PLAYER).map_or(0., |n| n.gold);
     let running = world.phase() == Phase::Running;
     for (i, kind) in BuildingKind::ALL.into_iter().enumerate() {
-        let x = r.x + 9. + i as f32 * TRAY_PITCH;
-        let slot = Rect::new(x, r.y + 10., 46., 70.);
+        let x = r.x + 8. + i as f32 * TRAY_PITCH;
+        let slot = Rect::new(x, r.y + 5., 39., 58.);
         let cost = world.build_cost(PLAYER, kind);
         let chosen = view.state.aim == Some(Aim::Build(kind));
         let together = field::cluster_words(kind).map_or_else(
@@ -711,13 +733,13 @@ fn tray(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
         let off = refused.is_some();
         let over = c.place(slot, Action::Aim(Aim::Build(kind)), Some(about), refused);
         let lift = if chosen {
-            -4.
+            -3.
         } else if over && !off {
-            -2.
+            -1.5
         } else {
             0.
         };
-        let face = Rect::new(x + 2., r.y + 12. + lift, 42., 42.);
+        let face = Rect::new(x + 2., r.y + 7. + lift, 35., 35.);
         let paint = if chosen {
             [176, 48, 36]
         } else if off {
@@ -734,17 +756,17 @@ fn tray(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
         } else {
             rgba(INK, 255)
         };
-        icons::building(c, kind, [face.x + 21., face.y + 23.], 26., mark);
+        icons::building(c, kind, [face.x + 17.5, face.y + 19.], 22., mark);
         c.figure(
             // The tenth is on the 0 key.
             format!("{}", (i + 1) % 10),
-            [face.x + 5., face.y + 2.],
-            10.,
+            [face.x + 4., face.y + 1.],
+            11.5,
             if off { PAPER } else { INK },
             Align::Left,
         );
         // Affordable prices stand on a paper ticket; the rest are bare and red.
-        let ticket = Rect::new(x + 2., r.y + 61., 42., 18.);
+        let ticket = Rect::new(x + 1., r.y + 47., 37., 16.);
         if !off {
             c.fill(ticket, rgba(PAPER, 255));
             c.fill(
@@ -754,8 +776,8 @@ fn tray(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
         }
         c.figure(
             brief(cost),
-            [x + 23., r.y + 63.],
-            12.,
+            [x + 19.5, r.y + 48.],
+            11.5,
             if off { [232, 128, 100] } else { INK },
             Align::Centre,
         );
@@ -771,14 +793,28 @@ pub fn purpose(kind: BuildingKind) -> &'static str {
         BuildingKind::City => "more population",
         BuildingKind::Base => "more of the population under arms",
         BuildingKind::Hospital => "troops recover faster",
-        BuildingKind::Outpost => "defends its surroundings; three make tanks",
+        BuildingKind::Outpost => "holds off attackers, better each level; three make tanks",
         BuildingKind::Silo => "missiles; three make nukes and MIRVs",
         BuildingKind::FlakTower => "shoots down missiles and nukes",
     }
 }
 
-fn world_unit_is_ours(session: &Session, id: u32) -> bool {
-    session.world.unit(id).is_some_and(|u| u.owner == PLAYER)
+/// What can be done with the units in hand, told while they are held.
+fn unit_hint(view: &View, session: &Session) -> String {
+    let world = &session.world;
+    let hand = &view.state.hand;
+    let picked = hand.picked(world, view.state.selection);
+    match picked.first().and_then(|&id| world.unit(id)) {
+        None => String::new(),
+        Some(_) if picked.len() > 1 => format!(
+            "{} units: right click sends them. Shift click adds or drops.",
+            picked.len()
+        ),
+        Some(unit) => format!(
+            "{}: right click or drag to send. E all tanks, Tab next.",
+            hand.name(unit)
+        ),
+    }
 }
 
 fn mode_hint(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
@@ -799,16 +835,12 @@ fn mode_hint(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
             true,
         ),
         Some(Aim::March(_)) => ("March: click the destination".to_string(), true),
-        None => match view.state.selection {
-            Selection::Unit(id) if world_unit_is_ours(session, id) => (
-                "Click to send it; a name plate opens its file".to_string(),
-                false,
-            ),
-            _ => (String::new(), false),
-        },
+        None => (unit_hint(view, session), false),
     };
     if !cancel && !text.is_empty() {
-        let r = Rect::new(tray.x + 40., y, tray.w - 80., 26.);
+        // Never narrower than its words.
+        let wide = (text.len() as f32 * 7.7 + 24.).max(tray.w - 80.);
+        let r = Rect::new(tray.x + (tray.w - wide) * 0.5, y, wide, 26.);
         c.paper(r, Sheet::Manila, Edge::Cut, 53);
         c.worn(text.clone(), [r.x + 12., r.y + 5.], 14., INK);
         y -= 30.;
@@ -895,13 +927,18 @@ fn alarms(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
     let name = |id: NationId| world.nation(id).map_or("?", |n| n.name).to_uppercase();
     let left = layout.ledger.x + layout.ledger.w + 14.;
     let right = layout.board.x - 14.;
-    let w = (right - left).min(440.);
+    let w = (right - left).min(370.);
     let x = ((c.size[0] - w) * 0.5).clamp(left, right - w);
-    let mut y = 12.;
+    let mut y = 8.;
 
-    if !invaders.is_empty() {
-        // Hazard paint round the whole screen. Where the fighting is, the map
-        // says; this plate says who, and takes us there.
+    // Loud while a danger is new: the screen is edged and the plate is tall.
+    let fresh = session.danger.invasions.iter().any(|i| i.loud(time));
+    let just_fired = session
+        .danger
+        .incoming
+        .iter()
+        .any(|i| world.tick().saturating_sub(i.launched) < u64::from(TICKS_PER_SECOND) * 4);
+    if fresh || just_fired {
         let [sw, sh] = c.size;
         let alpha = if flash { 255 } else { 150 };
         for edge in [
@@ -912,28 +949,41 @@ fn alarms(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
         ] {
             c.hazard(edge, alpha);
         }
-        let r = Rect::new(x, y, w, 54.);
-        c.brass(r, true, 61);
-        let enamel = r.inset(5.);
+    }
+    if !invaders.is_empty() {
+        // Where the fighting is, the map says; this says who, and takes us
+        // there.
+        let r = Rect::new(x, y, w, if fresh { 46. } else { 22. });
+        if fresh {
+            c.brass(r, true, 61);
+        }
+        let enamel = if fresh { r.inset(4.) } else { r };
         c.fill(
             enamel,
-            rgba(if flash { [196, 38, 26] } else { [138, 24, 18] }, 255),
+            rgba(
+                if fresh && flash {
+                    [196, 38, 26]
+                } else {
+                    [138, 24, 18]
+                },
+                255,
+            ),
         );
         c.frame(enamel.inset(1.5), 1., rgba(PAPER, 230));
-        c.stencil(
-            "UNDER ATTACK",
-            [r.x + r.w * 0.5, r.y + 6.],
-            22.,
-            rgba(PAPER, 255),
-            Align::Centre,
-        );
-        // Each invader with its colour, as many as fit on one line.
+        let head = "UNDER ATTACK";
+        let size = if fresh { 19. } else { 13. };
+        // Settled, the heading and the names share the one line.
+        let lead = if fresh {
+            0.
+        } else {
+            fonts::width(head, Face::Stencil, size) + 12.
+        };
         let mut shown = Vec::new();
         let mut used = 0.;
         for &n in &invaders {
             let text = name(n);
-            let wide = fonts::width(&text, Face::Figures, 12.) + 28.;
-            if used + wide > enamel.w - 50. && !shown.is_empty() {
+            let wide = fonts::width(&text, Face::Figures, 11.5) + 24.;
+            if used + wide > enamel.w - 36. - lead && !shown.is_empty() {
                 break;
             }
             used += wide;
@@ -941,59 +991,54 @@ fn alarms(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
         }
         let more = invaders.len() - shown.len();
         if more > 0 {
-            used += 40.;
+            used += 26.;
         }
-        let mut at = r.x + (r.w - used) * 0.5;
-        for (n, text, wide) in shown {
-            swatch(c, [at + 4., r.y + 34.], 11., n);
-            c.frame(
-                Rect::new(at + 3., r.y + 33., 13., 13.),
-                1.5,
+        let mut at = r.x + (r.w - used - lead) * 0.5;
+        let row = if fresh { r.y + 26. } else { r.y + 5. };
+        if fresh {
+            c.stencil(
+                head,
+                [r.x + r.w * 0.5, r.y + 4.],
+                size,
                 rgba(PAPER, 255),
+                Align::Centre,
             );
-            c.figure(text, [at + 20., r.y + 33.], 12., PAPER, Align::Left);
+        } else {
+            c.stencil(head, [at, r.y + 3.], size, rgba(PAPER, 255), Align::Left);
+            at += lead;
+        }
+        for (n, text, wide) in shown {
+            swatch(c, [at + 3., row + 1.], 10., n);
+            c.frame(Rect::new(at + 2., row, 12., 12.), 1.5, rgba(PAPER, 255));
+            c.figure(text, [at + 18., row], 11.5, PAPER, Align::Left);
             at += wide;
         }
         if more > 0 {
-            c.figure(
-                format!("+{more}"),
-                [at + 8., r.y + 33.],
-                12.,
-                PAPER,
-                Align::Left,
-            );
+            c.figure(format!("+{more}"), [at + 4., row], 11.5, PAPER, Align::Left);
         }
         c.hit(r, Action::NextDanger);
-        y += 60.;
+        y += r.h + 2.;
     }
     if spent {
-        // With missiles to announce as well, the heading has to do.
-        let brief = !session.danger.incoming.is_empty();
-        let r = Rect::new(x, y, w, if brief { 28. } else { 48. });
-        c.paper(r, Sheet::Telegram, Edge::Torn, 62);
-        if flash {
-            c.fill(r.inset(3.), [176, 30, 20, 60]);
-        }
+        let r = Rect::new(x, y, w, 20.);
+        c.fill(r, rgba(PAPER, 250));
+        c.frame(r.inset(1.5), 1.5, rgba(RED, if flash { 255 } else { 150 }));
         c.stencil(
             "COMMITTED TROOPS SPENT",
-            [r.x + r.w * 0.5, r.y + 3.],
-            17.,
+            [r.x + r.w * 0.5, r.y + 2.],
+            13.,
             rgba(RED, 255),
             Align::Centre,
         );
-        if !brief {
-            c.text(
-                "Push the lever up, or our land goes undefended",
-                [r.x + r.w * 0.5, r.y + 24.],
-                Face::Figures,
-                11.,
-                rgba(INK, 255),
-                Align::Centre,
-            );
-        }
-        y += r.h;
+        c.place(
+            r,
+            Action::Explain,
+            Some("Push the lever up, or our land goes undefended.".to_string()),
+            None,
+        );
+        y += r.h + 2.;
     }
-    // One plate for all that is coming at us: the map shows each.
+    // One strip for all that is coming at us: the map shows each.
     let incoming = &session.danger.incoming;
     if let Some(first) = incoming.first() {
         let eta = first
@@ -1013,40 +1058,29 @@ fn alarms(view: &View, session: &Session, layout: &Layout, c: &mut Canvas) {
                 n => what.push(format!("{n} {many}")),
             }
         }
-        let mut by: Vec<NationId> = incoming.iter().map(|i| i.by).collect();
-        by.sort_unstable();
-        by.dedup();
-        let r = Rect::new(x, y, w, 46.);
+        let r = Rect::new(x, y, w, 24.);
         c.hazard(r, 255);
-        let face = r.inset(5.);
+        let face = r.inset(3.);
         c.fill(
             face,
             rgba(if flash { [30, 18, 12] } else { [138, 24, 18] }, 255),
         );
         c.stencil(
             &format!("INCOMING: {}", what.join(", ")),
-            [face.x + 9., face.y + 1.],
-            17.,
+            [face.x + 8., face.y + 1.],
+            13.,
             rgba(PAPER, 255),
             Align::Left,
         );
-        let mut at = face.x + 9.;
-        for &n in by.iter().take(3) {
-            swatch(c, [at, face.y + 23.], 9., n);
-            let text = name(n);
-            let wide = fonts::width(&text, Face::Figures, 10.);
-            c.figure(text, [at + 13., face.y + 22.], 10., PAPER, Align::Left);
-            at += wide + 26.;
-        }
         c.figure(
             format!("{eta}s"),
-            [face.x + face.w - 8., face.y + 3.],
-            26.,
+            [face.x + face.w - 8., face.y],
+            17.,
             [255, 214, 120],
             Align::Right,
         );
         c.hit(r, Action::GotoCell(cell_of(world, first.target)));
-        y += 50.;
+        y += r.h + 2.;
     }
     // Another's MIRV is news for everyone.
     let far = world.strikes().iter().find(|s| {

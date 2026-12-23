@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use super::profile::Attention;
 use super::{Difficulty, Director, Stance};
 use crate::balance::TICKS_PER_SECOND;
 use crate::map::{Map, MapConfig, Setting, Terrain};
@@ -133,7 +134,7 @@ fn an_invasion_is_answered_within_a_few_seconds() {
     let mut world = painted(160, 80, &[[0, 0, 80, 80], [80, 0, 160, 80]]);
     world.nations[0].troops = 30_000.0;
     world.nations[1].troops = 30_000.0;
-    let mut director = Director::new(1, Difficulty::Normal, &world, Some(1));
+    let mut director = Director::new(1, Difficulty::Hard, &world, Some(1));
     play(&mut world, &mut director, SECOND);
     world.step(&[
         (1, Command::SetCommitment(90)),
@@ -148,6 +149,136 @@ fn an_invasion_is_answered_within_a_few_seconds() {
         matches!(intent.stance, Stance::Defending | Stance::Attacking),
         "{intent:?}"
     );
+}
+
+#[test]
+fn a_nation_of_limited_attention_notices_an_invasion_late() {
+    for (difficulty, soonest, latest) in [(Difficulty::Normal, 4, 16), (Difficulty::Easy, 8, 26)] {
+        let mut world = painted(160, 80, &[[0, 0, 80, 80], [80, 0, 160, 80]]);
+        world.nations[0].troops = 30_000.0;
+        world.nations[1].troops = 30_000.0;
+        let mut director = Director::new(1, difficulty, &world, Some(1));
+        play(&mut world, &mut director, SECOND);
+        world.step(&[
+            (1, Command::SetCommitment(90)),
+            (1, Command::Attack { target: 2 }),
+        ]);
+        let started = world.tick();
+        let before = world.nation(2).unwrap().commitment;
+        let mut answered = None;
+        while answered.is_none() && world.tick() < started + u64::from(latest * SECOND) {
+            let commands = director.think(&world);
+            if commands
+                .iter()
+                .any(|&(id, c)| id == 2 && matches!(c, Command::SetCommitment(x) if x > before))
+            {
+                answered = Some(world.tick() - started);
+            }
+            world.step(&commands);
+        }
+        let after = answered.expect("never answered");
+        assert!(
+            after + 1 >= u64::from(soonest * SECOND),
+            "{difficulty:?}: {after} ticks"
+        );
+    }
+}
+
+#[test]
+fn orders_in_any_minute_stay_under_the_cap() {
+    for difficulty in [Difficulty::Easy, Difficulty::Normal] {
+        let mut world = generated(640, 400, 12, 4);
+        let mut director = Director::new(9, difficulty, &world, None);
+        let cap = match difficulty {
+            Difficulty::Easy => Attention::EASY.cap(),
+            _ => Attention::NORMAL.cap(),
+        };
+        // Spawns are not orders in the running of a nation.
+        let opening = director.think(&world);
+        world.step(&opening);
+        world.begin();
+        let log = play(&mut world, &mut director, 900 * SECOND);
+        let count = world.nations().len() as NationId;
+        for id in 1..=count {
+            let ticks: Vec<u64> = log.iter().filter(|c| c.1 == id).map(|c| c.0).collect();
+            let mut from = 0;
+            for (i, &t) in ticks.iter().enumerate() {
+                while ticks[from] + u64::from(60 * SECOND) <= t {
+                    from += 1;
+                }
+                let inside = (i + 1 - from) as f32;
+                assert!(
+                    inside <= cap,
+                    "{difficulty:?} nation {id}: {inside} by tick {t}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn each_level_does_more_than_the_one_below() {
+    let orders = |difficulty| -> usize {
+        (5..8)
+            .map(|seed| {
+                let mut world = generated(640, 400, 12, seed);
+                let mut director = Director::new(seed, difficulty, &world, None);
+                let spawns = director.think(&world);
+                world.step(&spawns);
+                world.begin();
+                play(&mut world, &mut director, 480 * SECOND).len()
+            })
+            .sum()
+    };
+    let [easy, normal, hard, brutal] = [
+        Difficulty::Easy,
+        Difficulty::Normal,
+        Difficulty::Hard,
+        Difficulty::Brutal,
+    ]
+    .map(orders);
+    assert!(
+        easy < normal && normal < hard && hard < brutal,
+        "{easy} {normal} {hard} {brutal}"
+    );
+}
+
+#[test]
+fn a_victim_is_not_piled_on_before_the_closing_stage() {
+    for (difficulty, most) in [(Difficulty::Easy, 1), (Difficulty::Normal, 2)] {
+        let mut world = generated(640, 400, 12, 4);
+        let mut director = Director::new(4, difficulty, &world, None);
+        let spawns = director.think(&world);
+        world.step(&spawns);
+        world.begin();
+        for _ in 0..900 * SECOND {
+            let commands = director.think(&world);
+            let before: Vec<(NationId, NationId)> = fronts(&world);
+            world.step(&commands);
+            // Those who strike back are not joining in.
+            for (by, on) in fronts(&world) {
+                if before.contains(&(by, on)) || before.contains(&(on, by)) {
+                    continue;
+                }
+                let others = before.iter().filter(|f| f.1 == on).count();
+                assert!(
+                    others < most,
+                    "{difficulty:?}: {by} joined {others} on {on}"
+                );
+            }
+        }
+    }
+}
+
+fn fronts(world: &World) -> Vec<(NationId, NationId)> {
+    world
+        .attacks()
+        .iter()
+        .filter_map(|a| match a.target {
+            Target::Nation(t) => Some((a.attacker, t)),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]

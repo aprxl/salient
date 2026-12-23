@@ -243,6 +243,7 @@ pub(crate) fn set_cell(world: &mut World, i: usize, owner: NationId, waste: Wast
     }
     if old != owner {
         if old != 0 {
+            world.pockets.note_loss(i, old, world.tick);
             let nation = &mut world.nations[usize::from(old) - 1];
             nation.land -= 1;
             nation.last_taker = owner;

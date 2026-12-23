@@ -35,8 +35,8 @@ Screen options (--time is then seconds of match played, up to 3600):
   --screen NAME            start, loading, ground, match, report or replay
   --show A,B,...           rich, attacked, spent, offer, build, menu, mirv,
                            betray, defeat, finish, aim, inbound, incoming, army,
-                           battle, skirmish, refused, warask, pressed, flak, tower, invade, invade3, landing, salvo, split, silos, silosite, onset, splitting
-  --select WHAT            own, nation, building, ground, boat, unit, ship, firing, flak, silo or cluster
+                           battle, melee, drag, point, bound, pocket, seizing, ownpocket, seized, post, blast, skirmish, refused, warask, pressed, flak, tower, invade, invade3, landing, salvo, split, silos, silosite, onset, splitting
+  --select WHAT            own, nation, building, ground, boat, unit, tank, group, ship, firing, flak, silo, outpost or cluster
   --pointer x,y            the mouse, in interface units
   --dpi F                  display scale factor (1)";
 

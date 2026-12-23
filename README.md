@@ -50,15 +50,25 @@ army's cap.
   where it would complete or extend a cluster, bare where it cannot be built or
   would count for nothing. Cords run from the pointer to what it would join, and
   the particulars are docked above the tray.
-- **Invasions.** A striped board stands wherever we are being invaded, with the
-  invader's name and an arrow in their colour pointing the way they push, over a
-  hazard line along the attacked border. The board takes whatever part of that
-  border is in view; only when none is does a sign at the screen's edge point to
-  it. Click a board, or UNDER ATTACK (again for the next front), to go there.
-- **Incoming.** Every strike bound for our land shows its true blast, a ring
-  closing as the time runs out, the missile and its course, our works in the
-  way, and a card with sender, countdown and flak chance. Whatever is off
-  screen has a sign at that edge; the pocket map flashes both.
+- **Invasions.** A new invasion is loud: a striped board with the invader's
+  name and an arrow in their colour pointing the way they push, over a hazard
+  line along the attacked border, a tall UNDER ATTACK plate and painted screen
+  edges. After six seconds it settles to a small flag with its arrow, a thinner
+  line and a slim strip; point at the flag to have the board back. It shouts
+  again if we lose a tenth of our land since, or the front reaches our home
+  ground. Signs take whatever part of the border is in view; only when none is
+  does one at the screen's edge point to it. Click a sign, or UNDER ATTACK
+  (again for the next front), to go there.
+- **Incoming.** A strike that threatens our works shows its true blast, a ring
+  closing as the time runs out, the missile and the last stretch of its course,
+  and a card with sender, countdown and flak chance; strikes close together
+  share a card. A missile that will hit nothing of ours is only circled. The
+  pocket map flashes both.
+- **Staying out of the way.** SIGNALS fades old lines and leaves out what a flag
+  or card is already saying, a staff note folds to its title while there is
+  danger, and names of nations that are neither neighbours, enemies nor allies
+  are small and faint. The interface size (small, normal, large) is chosen on the
+  start screen or the pause menu.
 - **Missiles** cost 2,200 and a lone silo reloads one in 45 s; silos close
   together reload faster, to 22 s for five.
 - **Prices** rise in a straight line with each level of a kind, and fall (to half
@@ -93,7 +103,8 @@ army's cap.
 Staff notes explain expansion, building, the lever, frontiers, invasion and
 islands as each first matters. GOT IT puts one away; the switch at the foot of
 the opening order turns them off. A note that would lie over your buildings moves
-to the left edge, or folds to a title there; click it to read it.
+to the left edge, or folds to a title there (as it does while we are in
+danger); click it to read it.
 
 ## Sound
 
@@ -101,7 +112,8 @@ Mostly silent. Ambience comes in only close over the ground and follows what is
 under the camera; events are objects in the map room (a counter set down, a
 stamp, the field telephone, a siren); a MIRV launch cuts everything else.
 Volumes for ambience, events and alarms, and mute, are on the start screen and
-the pause menu. They and the staff-notes switch are kept in `settings.txt` under
+the pause menu. They, the interface size and the staff-notes switch are kept in
+`settings.txt` under
 `%APPDATA%\Salient` (`~/.config/Salient` elsewhere). The game runs the same
 with no sound device.
 

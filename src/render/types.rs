@@ -109,6 +109,11 @@ pub struct Marker {
     pub unit: u32,
     /// Units only: its guns are going.
     pub firing: bool,
+    /// The player's own.
+    pub ours: bool,
+    /// Someone else's and of no concern just now: a dot at mid zoom, nothing
+    /// from the whole map.
+    pub quiet: bool,
 }
 
 impl Marker {
@@ -126,6 +131,8 @@ impl Marker {
             unit: 0,
             heading: 0.,
             firing: false,
+            ours: false,
+            quiet: false,
         }
     }
 }
