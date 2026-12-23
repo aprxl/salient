@@ -3,6 +3,7 @@ name = "salient-sim"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
+license = "MIT"
 publish = false
 
 # Deliberately dependency-free: no GPU, window or engine code.

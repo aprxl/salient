@@ -189,3 +189,9 @@ Do not use `cargo fmt --all`: it also reformats the vendored engine.
 - `docs/`: design notes.
 - `vendor/atomic`: snapshot of the Atomic engine and Atomos. See
   `vendor/atomic/VENDORED.md` for its origin and how to refresh it.
+
+## Licence
+
+MIT, see `LICENSE`. The fonts in `assets/fonts/` keep their own licences
+(Apache 2.0 and the SIL Open Font License), and the recordings in
+`assets/sounds/` are CC0.
